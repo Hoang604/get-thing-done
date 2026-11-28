@@ -2,7 +2,7 @@
 import json
 import re
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -24,13 +24,19 @@ from compact_threshold_tracker import (
     sync_conversation_and_thresholds,
 )
 
-GuardMode = Literal["default", "boundary-plan", "boundary-auditor", "code-reviewer"]
-_LOCKED_SUBAGENT_MODES: frozenset[GuardMode] = frozenset(
-    {"boundary-auditor", "code-reviewer"}
-)
+StaticGuardMode = Literal["default", "boundary-plan"]
+
+
+@dataclass(frozen=True)
+class GuardStep2Spec:
+    mode: str
+    heading: str
+    body: str
+
 
 WARN_RATIO: float = 0.95
 BLOCK_RATIO: float = 0.975
+_MAX_REFERENCE_FILE_BYTES: int = 256 * 1024
 PHASE_MARKER_RE: re.Pattern[str] = re.compile(
     r"\b(boundary-plan|execute)\b", re.IGNORECASE
 )
@@ -41,13 +47,12 @@ SUBAGENT_MESSAGE_RE: re.Pattern[str] = re.compile(
     r"^\[Message\]\s+timestamp=\S+\s+sender=\S+\s+priority=\S+\s+content=(.*?)(?:\r?\n</SYSTEM_MESSAGE>\s*\Z|\Z)",
     re.DOTALL | re.MULTILINE,
 )
-AUDITOR_DIRECTIVE_RE: re.Pattern[str] = re.compile(
-    r"^\s*Audit boundary implementation plan\b.*(?:\bpassive code inspection protocol\b|\baudit_report_round_\d+\.md\b)",
-    re.IGNORECASE | re.DOTALL,
+REFERENCE_MD_PATH_RE: re.Pattern[str] = re.compile(
+    r"(?:file://)?((?:~|/)[^\s`'\"<>()\[\]]+/references/[A-Za-z0-9._-]+\.md)"
 )
-CODE_REVIEWER_DIRECTIVE_RE: re.Pattern[str] = re.compile(
-    r"^\s*Review (?:security|architecture-perf) scope:\s*.*(?:\bblind (?:security|architecture-perf) review protocol\b|\b(?:security_review_report|architecture_perf_review_report)\.md\b)",
-    re.IGNORECASE | re.DOTALL,
+CHECKPOINT_DIRECTIVE_RE: re.Pattern[str] = re.compile(
+    r"^\s*-\s+\*\*Pre-Compaction Checkpoint \(([^()\r\n]+)\):\*\*\s+(.+?)\s*$",
+    re.MULTILINE,
 )
 NON_CONTINUABLE_STOP_REASONS: frozenset[str] = frozenset(
     {
@@ -74,8 +79,8 @@ def is_explicit_user_text(text: str) -> bool:
     return True
 
 
-def apply_phase_markers(current: GuardMode, text: str) -> GuardMode:
-    state: GuardMode = current
+def apply_phase_markers(current: StaticGuardMode, text: str) -> StaticGuardMode:
+    state: StaticGuardMode = current
     for match in PHASE_MARKER_RE.finditer(text):
         state = (
             "boundary-plan"
@@ -92,11 +97,80 @@ def _extract_subagent_directive_text(content: str) -> str | None:
     return match.group(1).strip()
 
 
-def _detect_subagent_guard_mode(directive_text: str) -> GuardMode | None:
-    if AUDITOR_DIRECTIVE_RE.search(directive_text):
-        return "boundary-auditor"
-    if CODE_REVIEWER_DIRECTIVE_RE.search(directive_text):
-        return "code-reviewer"
+def _allowed_reference_roots() -> tuple[Path, ...]:
+    home: Path = Path.home()
+    cwd: Path = Path.cwd()
+    candidates: tuple[Path, ...] = (
+        home / ".gemini",
+        home / ".agents",
+        SCRIPT_DIR.parent.parent,
+        cwd / ".gemini",
+        cwd / ".agents",
+    )
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for root in candidates:
+        try:
+            canon: Path = root.expanduser().resolve()
+        except OSError:
+            continue
+        if canon not in seen:
+            seen.add(canon)
+            resolved.append(canon)
+    return tuple(resolved)
+
+
+def _is_within_roots(path: Path, roots: tuple[Path, ...]) -> bool:
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def _load_checkpoint_spec_from_file(
+    raw_path: str,
+    allowed_roots: tuple[Path, ...],
+) -> GuardStep2Spec | None:
+    try:
+        resolved: Path = Path(raw_path).expanduser().resolve()
+    except OSError:
+        return None
+    if not _is_within_roots(resolved, allowed_roots):
+        return None
+    try:
+        if not resolved.is_file():
+            return None
+        if resolved.stat().st_size > _MAX_REFERENCE_FILE_BYTES:
+            return None
+        content: str = resolved.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    match: re.Match[str] | None = CHECKPOINT_DIRECTIVE_RE.search(content)
+    if match is None:
+        return None
+    heading: str = match.group(1).strip()
+    body_text: str = match.group(2).strip()
+    if not heading or not body_text:
+        return None
+    return GuardStep2Spec(
+        mode=f"subagent:{resolved.stem}",
+        heading=heading,
+        body=f"2. **{heading}**: {body_text}\n",
+    )
+
+
+def _load_subagent_checkpoint_spec(directive_text: str) -> GuardStep2Spec | None:
+    matches: list[str] = REFERENCE_MD_PATH_RE.findall(directive_text)
+    if not matches:
+        return None
+    allowed_roots: tuple[Path, ...] = _allowed_reference_roots()
+    seen_paths: set[str] = set()
+    for raw_path in matches:
+        if raw_path in seen_paths:
+            continue
+        seen_paths.add(raw_path)
+        spec: GuardStep2Spec | None = _load_checkpoint_spec_from_file(
+            raw_path, allowed_roots
+        )
+        if spec is not None:
+            return spec
     return None
 
 
@@ -152,13 +226,13 @@ def _is_plan_write_finalized(tool_name: str, path: str, args: dict[str, object])
 
 
 def _apply_planner_tool_calls(
-    current: GuardMode,
+    current: StaticGuardMode,
     tool_calls_obj: object,
     allow_execute_exit: bool,
-) -> tuple[GuardMode, bool]:
-    if current in _LOCKED_SUBAGENT_MODES or not isinstance(tool_calls_obj, list):
+) -> tuple[StaticGuardMode, bool]:
+    if not isinstance(tool_calls_obj, list):
         return current, allow_execute_exit
-    state: GuardMode = current
+    state: StaticGuardMode = current
     can_exit_via_execute: bool = allow_execute_exit
     for tc in tool_calls_obj:
         if not isinstance(tc, dict):
@@ -192,14 +266,20 @@ def _apply_planner_tool_calls(
                 state = "default"
                 can_exit_via_execute = False
         elif name_obj == "invoke_subagent" and state == "boundary-plan":
-            if _unwrap_transcript_str(args_obj.get("TypeName")) == "boundary-auditor":
+            prompt_str: str | None = _unwrap_transcript_str(args_obj.get("Prompt"))
+            if prompt_str is not None and any(
+                p.endswith("/references/boundary-auditor.md")
+                for p in REFERENCE_MD_PATH_RE.findall(prompt_str)
+            ):
                 state = "default"
                 can_exit_via_execute = False
     return state, can_exit_via_execute
 
 
-def detect_guard_mode(transcript_path: str, last_user_input: str = "") -> GuardMode:
-    mode: GuardMode = "default"
+def resolve_guard_spec(
+    transcript_path: str, last_user_input: str = ""
+) -> GuardStep2Spec:
+    mode: StaticGuardMode = "default"
     allow_execute_exit: bool = False
     saw_user_input: bool = False
     saw_opening_system_msg: bool = False
@@ -243,11 +323,11 @@ def detect_guard_mode(transcript_path: str, last_user_input: str = "") -> GuardM
                             system_directive_texts.append(directive_text)
                             if not saw_user_input and not saw_opening_system_msg:
                                 saw_opening_system_msg = True
-                                subagent_mode: GuardMode | None = (
-                                    _detect_subagent_guard_mode(directive_text)
+                                subagent_spec: GuardStep2Spec | None = (
+                                    _load_subagent_checkpoint_spec(directive_text)
                                 )
-                                if subagent_mode is not None:
-                                    mode = subagent_mode
+                                if subagent_spec is not None:
+                                    return subagent_spec
                         continue
 
                     if step_type == "USER_INPUT" and source != "SYSTEM":
@@ -264,8 +344,14 @@ def detect_guard_mode(transcript_path: str, last_user_input: str = "") -> GuardM
         except Exception:
             pass
 
-    if mode not in _LOCKED_SUBAGENT_MODES and is_explicit_user_text(last_user_input):
+    if is_explicit_user_text(last_user_input):
         stripped_last_input: str = last_user_input.strip()
+        if not saw_user_input:
+            subagent_input_spec: GuardStep2Spec | None = (
+                _load_subagent_checkpoint_spec(last_user_input)
+            )
+            if subagent_input_spec is not None:
+                return subagent_input_spec
         is_echoed_directive: bool = (
             saw_opening_system_msg
             and not saw_user_input
@@ -282,23 +368,17 @@ def detect_guard_mode(transcript_path: str, last_user_input: str = "") -> GuardM
         is_already_recorded_user: bool = (
             saw_user_input and stripped_last_input == last_transcript_user_input
         )
-        subagent_input_mode: GuardMode | None = (
-            _detect_subagent_guard_mode(last_user_input)
-            if not saw_user_input
-            else None
-        )
-        if subagent_input_mode is not None:
-            mode = subagent_input_mode
-        elif not is_echoed_directive and not is_already_recorded_user:
+        if not is_echoed_directive and not is_already_recorded_user:
             mode = apply_phase_markers(mode, last_user_input)
 
-    return mode
+    return _STATIC_GUARD_SPECS[mode]
 
 
-_STEP_2_SPEC: dict[GuardMode, tuple[str, str]] = {
-    "boundary-plan": (
-        "Persist Settled Plan Parts & Open Targets First",
-        (
+_STATIC_GUARD_SPECS: dict[StaticGuardMode, GuardStep2Spec] = {
+    "boundary-plan": GuardStep2Spec(
+        mode="boundary-plan",
+        heading="Persist Settled Plan Parts & Open Targets First",
+        body=(
             "2. **Persist Settled Plan Parts & Open Targets First**: **When** the implementation plan is not yet finalized under `boundary-plan`, before dispatching any `read_file`/`rg` or other non-persistence tool call, persist the implementation plan in `<Artifact Directory>` (`write_file` on first checkpoint, `edit_file` on subsequent checkpoints, `ArtifactMetadata` with `UserFacing: true`, and `RequestFeedback: false` while any `[OPEN]` marker or `## Open Investigations` item remains):\n"
             "   - **Each independent plan unit in scope**: Evaluate each unit—a plan-level section, an individual `Canonical Knowledge Rulings` entry, a milestone's Tier 1 block, its `Module & Edge Derivation`, its `Seam Derivation` paired with `Literal Contracts`, or an individual line in `Caller & Sink Audit`, `Retired Forms`, or `File Manifest`—individually while holding the rest fixed (`Seam Derivation` and `Literal Contracts` depend on the boundary's implementation and external production boundary callers, whereas test files and pass-through callers govern only their own lines). Whenever all upstream decisions and `read_file` slices a unit depends on are inspected, write that unit literally into its place in the plan body; whenever any slice a unit depends on remains uninspected, mark that missing part `[OPEN: <what remains>]` inline inside a started milestone (or omit an unstarted unit from settled sections) and list its remaining `read_file`/`rg` targets in `## Open Investigations`.\n"
             "   - **`## Open Investigations` content**: Record in `## Open Investigations` solely what uninspected `[OPEN]` parts still need: pair each remaining `read_file`/`rg` target with the exact `[OPEN]` plan unit it resolves, and retain an `Inspected (do not re-read)` entry (with `#L<start>-L<end>` and verbatim source facts passing the deleted-file check—verified as if the source file were deleted from disk) only for already-inspected slices whose facts are still needed to finish an `[OPEN]` unit rather than repeating facts already written into the settled plan body. Keep one slice/target per bullet (no grouped files or prose file summaries).\n"
@@ -318,78 +398,63 @@ _STEP_2_SPEC: dict[GuardMode, tuple[str, str]] = {
             "   *Completion criterion*: every independent plan unit whose own upstream decisions and `read_file` slices are inspected sits literally in the implementation plan (without waiting on unread sibling items or test files); every still-uninspected part inside a started milestone carries an inline `[OPEN: ...]` marker; `## Open Investigations` lists each remaining target paired with its `[OPEN]` unit plus `Inspected (do not re-read)` entries (one slice per bullet with `#L<start>-L<end>`, passing the deleted-file check) strictly for slices still needed by an `[OPEN]` unit; and non-persistence tool calls run only after this save returns.\n"
         ),
     ),
-    "boundary-auditor": (
-        "Persist Settled Audit Judgments First",
-        (
-            "2. **Persist Settled Audit Judgments First**: **When** the round's audit report is not yet finalized across the entire audit scope, before dispatching any `read_file`/`rg` or other non-persistence tool call, persist settled findings immediately to `<appDataDir>/brain/<subagent-id>/audit_report_round_<N>.md` (`write_file`, passing `Overwrite: true` on subsequent checkpoints) by ruling individually on each table item (`M-xx`, `B-xx`, `S-xx`, `I-xx`, `R-xx`, `A-xx`), each `Changed Code Coverage` file, and each discovered discrepancy while holding other items fixed: **when** every code slice and `rg` search that item's verdict depends on (`PASS`/`FAIL`/`CLEAN`/`RESIDUE`, all-planes `None` in `Changed Code Coverage`, or a deterministic `F-xx` root cause) has been inspected, write that settled row or `F-xx` entry directly into the report tables and `### Findings`; **when** required reads or searches for an item remain uninspected, omit that row (and mark a `Changed Code Coverage` file `PENDING` alongside any already-confirmed `F-xx` until all planes covering it settle) rather than guessing or writing `## Open Investigations` into the report. Set every `Audit Verdict` status and `Final Delivery Gate` to `PENDING` until full audit coverage is reached, never emit the `Completed:` reply line on a checkpoint, and run remaining non-persistence tool calls only after this save returns. *Completion criterion*: every audit item whose required files and `rg` searches are inspected sits in `audit_report_round_<N>.md`, `Audit Verdict` stays `PENDING`, and non-persistence tool calls run only after this save returns.\n"
-        ),
-    ),
-    "code-reviewer": (
-        "Persist Settled Review Findings & Coverage First",
-        (
-            "2. **Persist Settled Review Findings & Coverage First**: **When** any target file in the review scope remains `NOT READ`, before dispatching any `read_file`/`rg` or other non-persistence tool call, persist all confirmed findings (`S-k` / `A-k`), `Open Questions`, and the `Coverage` table (`FULL` for completed target files, `NOT READ` for remaining target files) to `<appDataDir>/brain/<your-conversation-id>/<lens>_review_report.md` (`write_file`, passing `Overwrite: true` on subsequent checkpoints) with `Status: IN_PROGRESS`. Never emit the `Completed:` reply line on a checkpoint, and run remaining non-persistence tool calls only after this save returns. *Completion criterion*: every confirmed finding, `Open Question`, and `FULL`/`NOT READ` coverage row sits in the draft review report on disk, `Status` stays `IN_PROGRESS`, and non-persistence tool calls run only after this save returns.\n"
-        ),
-    ),
-    "default": (
-        "Persist Every Settled Change First",
-        (
+    "default": GuardStep2Spec(
+        mode="default",
+        heading="Persist Every Settled Change First",
+        body=(
             "2. **Persist Every Settled Change First**: **When** unwritten changes or uncompleted task steps remain, before dispatching any non-persistence tool call, inspect in your thoughts every change already determinable from context to any file whose creation or update is part of the current task under `<user_rules>`, and rule on each candidate change individually (holding other changes fixed and citing verified `file:line` facts in context) whether every codebase fact and `<user_rules>` check required to determine that change is already verified; when any change passes, dispatch only the `write_file`/`edit_file` calls for all passing changes in this step (emitting `<communication_model>`'s pre-edit rulings first if this is the task's first code edit)—never deferring a verified change until remaining files are read, never writing speculative edits that depend on unread facts. *Completion criterion*: every already-verified change to an authorized task file is written to disk before any non-persistence tool call runs.\n"
         ),
     ),
 }
 
+DEFAULT_GUARD_SPEC: GuardStep2Spec = _STATIC_GUARD_SPECS["default"]
+BOUNDARY_PLAN_GUARD_SPEC: GuardStep2Spec = _STATIC_GUARD_SPECS["boundary-plan"]
+
 
 def build_warning_message(
     current_tokens: int,
     threshold_tokens: int,
-    guard_mode: GuardMode = "default",
+    guard_spec: GuardStep2Spec = DEFAULT_GUARD_SPEC,
 ) -> str:
     pct: float = compute_usage_percentage(
         current_tokens, threshold_tokens, fallback=90.0
     )
-    _, step_2 = _STEP_2_SPEC[guard_mode]
     return (
         "<critical_instructions>\n"
         f"Context usage is at {pct:.1f}% ({current_tokens} / {threshold_tokens} tokens). If this message denied a read/search tool call, that call is paused for this single step only and is already unlocked for your next response. Execute in order:\n"
         f"1. **Context-Usage Notice**: **When** 100% of the user's request is already completed on disk, omit any context notice and deliver your normal final response; otherwise, in this response only, state a one-sentence notice in the user's language reporting that context is at {pct:.1f}% ({current_tokens} / {threshold_tokens} tokens) and naming any files being saved in this step—never mentioning context usage or save status again and never estimating or inventing a percentage on any step that did not just receive a new hook budget message.\n"
-        f"{step_2}"
+        f"{guard_spec.body}"
         "3. **Continue Normal Task Execution**: **When** all changes passing Step 2 are on disk (immediately in this response if none passed, or on the very next step as soon as Step 2's `write_file`/`edit_file` calls return), advance or finish the request by the exact same task-completion and user-interaction conditions as an unwarned turn—silently dispatching the next required tool calls (including re-dispatching any read/search call paused for 1 step by this guard) whenever unblocked task work remains, ending the turn only when the task reaches a genuine completion or user-input boundary, and writing `<summary>` (or `Compaction Summary Protocol` headings) only when the harness explicitly prompts for a compaction summary while the conversation is still in context. *Completion criterion*: execution continues without stopping after a save or emitting a premature `<summary>` until either the user's request reaches a real completion/input boundary or subsequent tool calls trigger the harness's compaction prompt.\n"
         "</critical_instructions>"
     )
 
 
-def _step_2_heading(guard_mode: GuardMode) -> str:
-    return _STEP_2_SPEC[guard_mode][0]
-
-
 def build_subsequent_block_message(
     current_tokens: int,
     threshold_tokens: int,
-    guard_mode: GuardMode = "default",
+    guard_spec: GuardStep2Spec = DEFAULT_GUARD_SPEC,
 ) -> str:
     pct: float = compute_usage_percentage(
         current_tokens, threshold_tokens, fallback=97.50
     )
-    step_2_name: str = _step_2_heading(guard_mode)
     return (
         f"DEFERRED FOR 1 STEP (context at {pct:.1f}%: {current_tokens} / {threshold_tokens} tokens): "
-        f"Paused for this single step alongside the context-budget instruction in this turn, and already unlocked for your next response—apply **{step_2_name}** and **Continue Normal Task Execution** there to re-dispatch this call right after any Step 2 writes return (or immediately in this response if none pass)."
+        f"Paused for this single step alongside the context-budget instruction in this turn, and already unlocked for your next response—apply **{guard_spec.heading}** and **Continue Normal Task Execution** there to re-dispatch this call right after any Step 2 writes return (or immediately in this response if none pass)."
     )
 
 
 def build_premature_summary_continue_message(
     current_tokens: int,
     threshold_tokens: int,
-    guard_mode: GuardMode = "default",
+    guard_spec: GuardStep2Spec = DEFAULT_GUARD_SPEC,
 ) -> str:
     pct: float = compute_usage_percentage(
         current_tokens, threshold_tokens, fallback=97.50
     )
-    step_2_name: str = _step_2_heading(guard_mode)
     return (
         "<critical_instructions>\n"
         f"PREMATURE COMPACTION SUMMARY DETECTED (context is at {pct:.1f}%: {current_tokens} / {threshold_tokens} tokens — auto-compaction has NOT occurred and the harness has NOT prompted for `<summary>`).\n"
-        f"**When** resuming from this premature summary, apply **{step_2_name}** and **Continue Normal Task Execution** from the context-budget instruction earlier in this cycle immediately in this turn—never apologizing, explaining why `<summary>` was emitted, or outputting another summary or status recap.\n"
+        f"**When** resuming from this premature summary, apply **{guard_spec.heading}** and **Continue Normal Task Execution** from the context-budget instruction earlier in this cycle immediately in this turn—never apologizing, explaining why `<summary>` was emitted, or outputting another summary or status recap.\n"
         "</critical_instructions>"
     )
 
@@ -448,18 +513,18 @@ def evaluate_tool_budget_guard(
         )
         save_conversation_state(state_dir, blocked_state)
 
-        guard_mode: GuardMode = detect_guard_mode(transcript_path)
+        guard_spec: GuardStep2Spec = resolve_guard_spec(transcript_path)
         if is_first_block_in_turn:
             reason_msg: str = build_warning_message(
                 display_tokens,
                 entry.compact_threshold,
-                guard_mode=guard_mode,
+                guard_spec=guard_spec,
             )
         else:
             reason_msg = build_subsequent_block_message(
                 display_tokens,
                 entry.compact_threshold,
-                guard_mode=guard_mode,
+                guard_spec=guard_spec,
             )
 
         return {
@@ -512,13 +577,13 @@ def evaluate_budget_guard(
                 warned_at_tokens=effective_tokens,
             )
             save_conversation_state(state_dir, updated_state)
-            guard_mode: GuardMode = detect_guard_mode(
+            guard_spec: GuardStep2Spec = resolve_guard_spec(
                 transcript_path, last_user_input
             )
             msg: str = build_warning_message(
                 effective_tokens,
                 entry.compact_threshold,
-                guard_mode=guard_mode,
+                guard_spec=guard_spec,
             )
             return {"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}
 
@@ -564,11 +629,11 @@ def _check_premature_summary_continuation(
                 **{resumed_field: state.last_turn},
             ),
         )
-        guard_mode: GuardMode = detect_guard_mode(transcript_path)
+        guard_spec: GuardStep2Spec = resolve_guard_spec(transcript_path)
         return build_premature_summary_continue_message(
             state.effective_tokens,
             entry.compact_threshold,
-            guard_mode=guard_mode,
+            guard_spec=guard_spec,
         )
 
 

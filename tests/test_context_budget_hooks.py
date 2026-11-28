@@ -21,14 +21,18 @@ from compact_threshold_tracker import (
     sync_conversation_and_thresholds,
 )
 from context_budget_guard import (
+    BOUNDARY_PLAN_GUARD_SPEC,
+    DEFAULT_GUARD_SPEC,
+    GuardStep2Spec,
+    _MAX_REFERENCE_FILE_BYTES,
     build_premature_summary_continue_message,
     build_subsequent_block_message,
     build_warning_message,
-    detect_guard_mode,
     evaluate_budget_guard,
     evaluate_post_invocation_guard,
     evaluate_stop_guard,
     evaluate_tool_budget_guard,
+    resolve_guard_spec,
 )
 
 
@@ -728,14 +732,45 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(len(ci_after_compact.get("injectSteps", [])), 1)
 
-    def test_detect_guard_mode_tracks_plan_auditor_and_default_transitions(self) -> None:
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "default")
+    def _write_fixture_reference(
+        self,
+        rel_path: str,
+        heading: str,
+        body: str,
+    ) -> Path:
+        ref_file: Path = self.temp_dir / rel_path
+        ref_file.parent.mkdir(parents=True, exist_ok=True)
+        ref_file.write_text(
+            f"# Fixture Subagent\n\n## Compaction Checkpointing & Monotonic Resume\n\n"
+            f"- **Pre-Compaction Checkpoint ({heading}):** {body}\n",
+            encoding="utf-8",
+        )
+        return ref_file
+
+    def _run_in_temp_cwd(self, fn):
+        prev_cwd: Path = Path.cwd()
+        os.chdir(self.temp_dir)
+        try:
+            return fn()
+        finally:
+            os.chdir(prev_cwd)
+
+    def test_resolve_guard_spec_tracks_plan_dynamic_subagent_and_default_transitions(self) -> None:
+        worker_heading: str = "Persist Fixture Audit First"
+        worker_body: str = "Save fixture audit rows to fixture_audit.md before reading more."
+        worker_ref: Path = self._write_fixture_reference(
+            ".gemini/skills/audit/references/worker-a.md",
+            worker_heading,
+            worker_body,
+        )
+
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "default")
         self.assertEqual(
-            detect_guard_mode("", last_user_input="/boundary-plan refactor"),
+            resolve_guard_spec("", last_user_input="/boundary-plan refactor").mode,
             "boundary-plan",
         )
         self.assertEqual(
-            detect_guard_mode("", last_user_input="<CONTEXT_SUMMARY>boundary-plan</CONTEXT_SUMMARY>"),
+            resolve_guard_spec("", last_user_input="<CONTEXT_SUMMARY>boundary-plan</CONTEXT_SUMMARY>").mode,
             "default",
         )
 
@@ -744,20 +779,20 @@ class TestContextBudgetHooks(unittest.TestCase):
         self._append_step({"type": "TOOL_RESPONSE", "source": "SYSTEM", "content": "boundary-plan execute"})
         self._append_step({"type": "USER_INPUT", "source": "SYSTEM", "content": "boundary-plan"})
         self._append_step({"type": "CHECKPOINT", "source": "SYSTEM", "content": "<CONTEXT_SUMMARY>boundary-plan</CONTEXT_SUMMARY>"})
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "default")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "default")
 
         # Real explicit user prompt with /boundary-plan activates plan phase
         self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Use /boundary-plan on module X"})
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "boundary-plan")
 
         # Word-interior 'executed' and planner text mentioning 'execute' keep plan phase active
         self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Baseline executed fine, continue"})
         self._append_step({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "Waiting to execute later"})
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "boundary-plan")
 
-        # Explicit user 'execute' ends plan phase; subsequent SYSTEM_MESSAGE after USER_INPUT cannot switch to auditor
+        # Explicit user 'execute' ends plan phase; subsequent SYSTEM_MESSAGE after USER_INPUT cannot switch to subagent spec
         self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Approved, execute now"})
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "default")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "default")
         self._append_step(
             {
                 "type": "SYSTEM_MESSAGE",
@@ -765,16 +800,23 @@ class TestContextBudgetHooks(unittest.TestCase):
                 "content": (
                     "<SYSTEM_MESSAGE>\n"
                     "[Message] timestamp=2026-11-17T03:59:15Z sender=sub-1 priority=MESSAGE_PRIORITY_HIGH "
-                    "content=Audit boundary implementation plan at plan.md with implementation ledger at ledger.md. "
-                    "Execute your passive code inspection protocol and deliver audit_report_round_1.md.\n"
+                    f"content=Read and follow {worker_ref}. Execute inspection.\n"
                     "</SYSTEM_MESSAGE>"
                 ),
             }
         )
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "default")
+        self.assertEqual(
+            self._run_in_temp_cwd(
+                lambda: resolve_guard_spec(
+                    str(self.transcript_file),
+                    last_user_input=f"Read and follow {worker_ref}.",
+                )
+            ).mode,
+            "default",
+        )
 
         self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Draft next task via @[boundary-plan]"})
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "boundary-plan")
 
         # Prefers transcript_full.jsonl over truncated transcript.jsonl when present
         full_file: Path = self.transcript_file.with_name("transcript_full.jsonl")
@@ -782,17 +824,15 @@ class TestContextBudgetHooks(unittest.TestCase):
             json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "proceed with /execute"}) + "\n",
             encoding="utf-8",
         )
-        self.assertEqual(detect_guard_mode(str(self.transcript_file)), "default")
+        self.assertEqual(resolve_guard_spec(str(self.transcript_file)).mode, "default")
 
-        # Subagent transcript: SYSTEM_SDK hook step followed by opening SYSTEM [Message] activates boundary-auditor
-        auditor_transcript: Path = self.temp_dir / "auditor_conv" / "transcript.jsonl"
-        auditor_transcript.parent.mkdir(parents=True, exist_ok=True)
-        auditor_directive: str = (
-            "Audit boundary implementation plan at [implementation_plan.md](file:///tmp/plan.md) "
-            "with implementation ledger at [implementation_ledger.md](file:///tmp/ledger.md). "
-            "Execute your passive code inspection protocol and deliver audit_report_round_1.md."
+        # Subagent transcript: SYSTEM_SDK hook step followed by opening SYSTEM [Message] loads dynamic reference spec
+        subagent_transcript: Path = self.temp_dir / "auditor_conv" / "transcript.jsonl"
+        subagent_transcript.parent.mkdir(parents=True, exist_ok=True)
+        subagent_directive: str = (
+            f"Read and follow {worker_ref}. Execute passive inspection and deliver fixture_audit.md."
         )
-        with open(auditor_transcript, "w", encoding="utf-8") as f:
+        with open(subagent_transcript, "w", encoding="utf-8") as f:
             f.write(
                 json.dumps(
                     {
@@ -812,7 +852,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                             "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
                             "<SYSTEM_MESSAGE>\n"
                             "[Message] timestamp=2026-11-17T03:59:15Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH "
-                            f"content={auditor_directive}\n"
+                            f"content={subagent_directive}\n"
                             "</SYSTEM_MESSAGE>"
                         ),
                     }
@@ -830,10 +870,15 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        # Even if last_user_input echoes the directive containing 'Execute', auditor mode stays active
-        self.assertEqual(detect_guard_mode(str(auditor_transcript), last_user_input=auditor_directive), "boundary-auditor")
+        # Even if last_user_input echoes the directive containing 'Execute', dynamic subagent spec stays locked
+        loaded_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec(str(subagent_transcript), last_user_input=subagent_directive)
+        )
+        self.assertEqual(loaded_spec.mode, "subagent:worker-a")
+        self.assertEqual(loaded_spec.heading, worker_heading)
+        self.assertIn(worker_body, loaded_spec.body)
 
-        # Non-auditor subagent opening SYSTEM_MESSAGE stays default
+        # Non-checkpoint subagent opening SYSTEM_MESSAGE stays default
         other_subagent_transcript: Path = self.temp_dir / "other_subagent_conv" / "transcript.jsonl"
         other_subagent_transcript.parent.mkdir(parents=True, exist_ok=True)
         other_subagent_transcript.write_text(
@@ -847,7 +892,7 @@ class TestContextBudgetHooks(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
-        self.assertEqual(detect_guard_mode(str(other_subagent_transcript)), "default")
+        self.assertEqual(resolve_guard_spec(str(other_subagent_transcript)).mode, "default")
 
     def test_detect_guard_mode_tracks_internal_plan_remediation_transitions(self) -> None:
         flow_transcript: Path = self.temp_dir / "remediation_flow" / "transcript.jsonl"
@@ -872,7 +917,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "default")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "default")
 
         # Reading boundary-plan SKILL.md during execute switches into boundary-plan even without content
         with open(flow_transcript, "a", encoding="utf-8") as f:
@@ -889,7 +934,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "boundary-plan")
 
         # Draft checkpoint with RequestFeedback=False and open markers keeps boundary-plan
         draft_text: str = "## Milestone 1\n- [OPEN: check caller]\n\n## Open Investigations\n- x\n"
@@ -914,7 +959,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "boundary-plan")
 
         # Finalizing implementation_plan_round_1.md with RequestFeedback=False and zero open markers exits to default
         final_text: str = "## Milestone 1\n- Done\n"
@@ -940,7 +985,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "default")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "default")
 
         # Entering boundary-plan again then editing a workspace code file returns to default
         with open(flow_transcript, "a", encoding="utf-8") as f:
@@ -956,7 +1001,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "boundary-plan")
         with open(flow_transcript, "a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
@@ -970,12 +1015,17 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(flow_transcript)), "default")
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "default")
 
-        # Auditor mode remains sticky across planner tool calls
-        auditor_flow: Path = self.temp_dir / "auditor_sticky" / "transcript.jsonl"
-        auditor_flow.parent.mkdir(parents=True, exist_ok=True)
-        with open(auditor_flow, "w", encoding="utf-8") as f:
+        # Dynamic subagent spec remains sticky across planner tool calls (e.g., reading boundary-plan SKILL.md)
+        sticky_ref: Path = self._write_fixture_reference(
+            ".gemini/skills/audit/references/sticky-worker.md",
+            "Persist Sticky Checkpoint First",
+            "Save sticky progress to sticky.md before continuing.",
+        )
+        sticky_flow: Path = self.temp_dir / "auditor_sticky" / "transcript.jsonl"
+        sticky_flow.parent.mkdir(parents=True, exist_ok=True)
+        with open(sticky_flow, "w", encoding="utf-8") as f:
             f.write(
                 json.dumps(
                     {
@@ -983,7 +1033,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                         "source": "SYSTEM",
                         "content": (
                             "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-17T03:59:15Z sender=p priority=HIGH "
-                            "content=Audit boundary implementation plan at round.md. Execute your passive code inspection protocol.\n"
+                            f"content=Read and follow {sticky_ref}.\n"
                             "</SYSTEM_MESSAGE>"
                         ),
                     }
@@ -1002,25 +1052,166 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(auditor_flow)), "boundary-auditor")
+        sticky_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec(str(sticky_flow))
+        )
+        self.assertEqual(sticky_spec.mode, "subagent:sticky-worker")
+
+    def test_dynamic_subagent_reference_loader_security_bounds_and_parent_exit(
+        self,
+    ) -> None:
+        parent_flow: Path = self.temp_dir / "self_auditor_exit" / "transcript.jsonl"
+        parent_flow.parent.mkdir(parents=True, exist_ok=True)
+        auditor_prompt: str = (
+            "Read and follow /tmp/skills/boundary-plan/references/boundary-auditor.md "
+            "and check /tmp/plan.md."
+        )
+        with open(parent_flow, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "tool_calls": [
+                            {
+                                "name": "read_file",
+                                "args": {
+                                    "Path": "/home/u/.gemini/config/skills/boundary-plan/SKILL.md"
+                                },
+                            },
+                            {
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "TypeName": '"self"',
+                                    "Role": '"Helper"',
+                                    "Prompt": '"Read /tmp/skills/other/references/helper.md and inspect src/"',
+                                },
+                            },
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        # Non-auditor self subagent (even with another references/*.md path) keeps parent in boundary-plan mode
+        self.assertEqual(resolve_guard_spec(str(parent_flow)).mode, "boundary-plan")
+
+        with open(parent_flow, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "tool_calls": [
+                            {
+                                "name": "invoke_subagent",
+                                "args": {
+                                    "TypeName": '"self"',
+                                    "Role": '"Boundary Auditor"',
+                                    "Prompt": json.dumps(auditor_prompt),
+                                },
+                            }
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        # Auditor self subagent exits parent boundary-plan back to default
+        self.assertEqual(resolve_guard_spec(str(parent_flow)).mode, "default")
+
+        # Multi-reference prompt skips markerless helper reference and loads first reference with marker (including file:// URI)
+        helper_ref: Path = self.temp_dir / ".gemini" / "skills" / "triage" / "references" / "standard-only.md"
+        helper_ref.parent.mkdir(parents=True, exist_ok=True)
+        helper_ref.write_text("# Standard Only\nNo checkpoint directive here.\n", encoding="utf-8")
+
+        target_heading: str = "Persist Multi-Ref Worker First"
+        target_body: str = "Save settled rows to multi_worker.md before any read."
+        target_ref: Path = self._write_fixture_reference(
+            ".gemini/skills/triage/references/worker-b.md",
+            target_heading,
+            target_body,
+        )
+        multi_prompt: str = (
+            f"Standard: {helper_ref}. Instructions: [worker-b.md](file://{target_ref}). Run triage."
+        )
+        multi_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec("", last_user_input=multi_prompt)
+        )
+        self.assertEqual(multi_spec.mode, "subagent:worker-b")
+        self.assertEqual(multi_spec.heading, target_heading)
+        self.assertIn(target_body, multi_spec.body)
+
+        # Untrusted path outside allowed roots is rejected (fails closed to default)
+        evil_ref: Path = self._write_fixture_reference(
+            "outside/references/evil.md",
+            "Untrusted Heading",
+            "Should never be loaded.",
+        )
+        self.assertEqual(
+            self._run_in_temp_cwd(
+                lambda: resolve_guard_spec("", last_user_input=f"Read {evil_ref}.")
+            ),
+            DEFAULT_GUARD_SPEC,
+        )
+
+        # Symlink inside .gemini pointing outside allowed roots is rejected via canonical containment
+        symlink_ref: Path = self.temp_dir / ".gemini" / "skills" / "triage" / "references" / "escape.md"
+        symlink_ref.symlink_to(evil_ref)
+        self.assertEqual(
+            self._run_in_temp_cwd(
+                lambda: resolve_guard_spec("", last_user_input=f"Read {symlink_ref}.")
+            ),
+            DEFAULT_GUARD_SPEC,
+        )
+
+        # Oversized reference file exceeding _MAX_REFERENCE_FILE_BYTES is rejected
+        huge_ref: Path = self.temp_dir / ".gemini" / "skills" / "triage" / "references" / "huge.md"
+        huge_ref.write_text(
+            "- **Pre-Compaction Checkpoint (Huge Heading):** Body\n"
+            + ("x" * (_MAX_REFERENCE_FILE_BYTES + 64)),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_in_temp_cwd(
+                lambda: resolve_guard_spec("", last_user_input=f"Read {huge_ref}.")
+            ),
+            DEFAULT_GUARD_SPEC,
+        )
 
     def test_guard_mode_routes_warning_block_and_premature_summary_branches(self) -> None:
-        all_modes = ("default", "boundary-plan", "boundary-auditor", "code-reviewer")
+        sub_heading: str = "Persist Custom Subagent Checkpoint First"
+        sub_body: str = "Write settled custom items to custom_report.md before reading more."
+        sub_ref: Path = self._write_fixture_reference(
+            ".gemini/skills/custom/references/custom-worker.md",
+            sub_heading,
+            sub_body,
+        )
+        custom_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec("", last_user_input=f"Read and follow {sub_ref}.")
+        )
+        all_specs: tuple[GuardStep2Spec, ...] = (
+            DEFAULT_GUARD_SPEC,
+            BOUNDARY_PLAN_GUARD_SPEC,
+            custom_spec,
+        )
         warnings = {
-            mode: build_warning_message(460_000, 480_000, guard_mode=mode)
-            for mode in all_modes
+            spec.mode: build_warning_message(460_000, 480_000, guard_spec=spec)
+            for spec in all_specs
         }
-        self.assertEqual(len(set(warnings.values())), len(all_modes))
+        self.assertEqual(len(set(warnings.values())), len(all_specs))
         sub_blocks = {
-            mode: build_subsequent_block_message(470_000, 480_000, guard_mode=mode)
-            for mode in all_modes
+            spec.mode: build_subsequent_block_message(470_000, 480_000, guard_spec=spec)
+            for spec in all_specs
         }
-        self.assertEqual(len(set(sub_blocks.values())), len(all_modes))
+        self.assertEqual(len(set(sub_blocks.values())), len(all_specs))
         premature = {
-            mode: build_premature_summary_continue_message(465_000, 480_000, guard_mode=mode)
-            for mode in all_modes
+            spec.mode: build_premature_summary_continue_message(465_000, 480_000, guard_spec=spec)
+            for spec in all_specs
         }
-        self.assertEqual(len(set(premature.values())), len(all_modes))
+        self.assertEqual(len(set(premature.values())), len(all_specs))
+        self.assertIn(sub_heading, warnings[custom_spec.mode])
+        self.assertIn(sub_body, warnings[custom_spec.mode])
+        self.assertIn(sub_heading, sub_blocks[custom_spec.mode])
+        self.assertIn(sub_heading, premature[custom_spec.mode])
 
         # 1. PreInvocation CLI at >=95% with lastUserInput carrying boundary-plan emits plan warning branch
         self._append_planner_step(460_000, 0, output_tokens=200)
@@ -1056,7 +1247,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         plan_msg: str = cli_plan["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertEqual(
             plan_msg,
-            build_warning_message(460_200, 480_000, guard_mode="boundary-plan"),
+            build_warning_message(460_200, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
         # 2. PreToolUse block at >=97.5% (1st and subsequent in same turn) emits plan branches while in plan phase
@@ -1080,7 +1271,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             deny_first.get("reason"),
-            build_warning_message(tool_display_tokens, 480_000, guard_mode="boundary-plan"),
+            build_warning_message(tool_display_tokens, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
         deny_second = evaluate_tool_budget_guard(
@@ -1093,7 +1284,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             deny_second.get("reason"),
-            build_subsequent_block_message(tool_display_tokens, 480_000, guard_mode="boundary-plan"),
+            build_subsequent_block_message(tool_display_tokens, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
         # 3. Premature summary during boundary-plan phase emits plan continue variant
@@ -1120,7 +1311,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             post_plan["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_premature_summary_continue_message(466_300, 480_000, guard_mode="boundary-plan"),
+            build_premature_summary_continue_message(466_300, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
         stop_plan = evaluate_stop_guard(
             conv_id="conv-tool-plan",
@@ -1132,7 +1323,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             stop_plan.get("reason"),
-            build_premature_summary_continue_message(466_300, 480_000, guard_mode="boundary-plan"),
+            build_premature_summary_continue_message(466_300, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
         # 4. After user sends execute, PreInvocation reverts to default branch
@@ -1148,17 +1339,15 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             res_after_execute["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_warning_message(466_200, 480_000, guard_mode="default"),
+            build_warning_message(466_200, 480_000, guard_spec=DEFAULT_GUARD_SPEC),
         )
 
-        # 5. Subagent opening SYSTEM_MESSAGE routes PreInvocation CLI, PreToolUse (1st & 2nd), PostInvocation, and Stop to boundary-auditor
-        transcript_auditor: Path = self.temp_dir / "auditor_transcript.jsonl"
-        auditor_prompt: str = (
-            "Audit boundary implementation plan at [implementation_plan.md](file:///tmp/plan.md) "
-            "with implementation ledger at [implementation_ledger.md](file:///tmp/ledger.md). "
-            "Execute your passive code inspection protocol and deliver audit_report_round_1.md."
+        # 5. Subagent opening SYSTEM_MESSAGE routes PreInvocation CLI, PreToolUse (1st & 2nd), PostInvocation, and Stop to dynamic reference spec
+        transcript_subagent: Path = self.temp_dir / "custom_subagent_transcript.jsonl"
+        subagent_prompt: str = (
+            f"Read and follow {sub_ref}. Execute work and deliver custom_report.md."
         )
-        with open(transcript_auditor, "w", encoding="utf-8") as f:
+        with open(transcript_subagent, "w", encoding="utf-8") as f:
             f.write(
                 json.dumps(
                     {
@@ -1177,7 +1366,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                         "content": (
                             "<SYSTEM_MESSAGE>\n"
                             "[Message] timestamp=2026-11-17T03:59:15Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH "
-                            f"content={auditor_prompt}\n"
+                            f"content={subagent_prompt}\n"
                             "</SYSTEM_MESSAGE>"
                         ),
                     }
@@ -1186,58 +1375,63 @@ class TestContextBudgetHooks(unittest.TestCase):
             )
             f.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 460_000, "cache_read_tokens": 0, "output_tokens": 200}) + "\n")
 
-        cli_auditor = json.loads(
+        cli_subagent = json.loads(
             subprocess.run(
                 ["python3", str(guard_script)],
                 input=json.dumps(
                     {
-                        "conversationId": "conv-cli-auditor",
+                        "conversationId": "conv-cli-subagent",
                         "modelName": "Gemini 4 Argon (High)",
-                        "transcriptPath": str(transcript_auditor),
-                        "lastUserInput": auditor_prompt,
+                        "transcriptPath": str(transcript_subagent),
+                        "lastUserInput": subagent_prompt,
                     }
                 ),
                 text=True,
                 capture_output=True,
                 env=env,
+                cwd=str(self.temp_dir),
                 check=True,
             ).stdout
         )
         self.assertEqual(
-            cli_auditor["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_warning_message(460_200, 480_000, guard_mode="boundary-auditor"),
+            cli_subagent["injectSteps"][0]["systemMessage"]["systemMessage"],
+            build_warning_message(460_200, 480_000, guard_spec=custom_spec),
         )
 
-        with open(transcript_auditor, "a", encoding="utf-8") as f:
+        with open(transcript_subagent, "a", encoding="utf-8") as f:
             f.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 466_000, "cache_read_tokens": 0, "output_tokens": 200}) + "\n")
 
-        auditor_deny_first = evaluate_tool_budget_guard(
-            conv_id="conv-tool-auditor",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(transcript_auditor),
-            tool_call={"name": "read_file", "args": {"Path": str(target_file)}},
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
+        subagent_deny_first = self._run_in_temp_cwd(
+            lambda: evaluate_tool_budget_guard(
+                conv_id="conv-tool-subagent",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(transcript_subagent),
+                tool_call={"name": "read_file", "args": {"Path": str(target_file)}},
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
         )
         self.assertEqual(
-            auditor_deny_first.get("reason"),
-            build_warning_message(tool_display_tokens, 480_000, guard_mode="boundary-auditor"),
+            subagent_deny_first.get("reason"),
+            build_warning_message(tool_display_tokens, 480_000, guard_spec=custom_spec),
         )
 
-        auditor_deny_second = evaluate_tool_budget_guard(
-            conv_id="conv-tool-auditor",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(transcript_auditor),
-            tool_call={"name": "read_file", "args": {"Path": str(target_file)}},
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
+        subagent_deny_second = self._run_in_temp_cwd(
+            lambda: evaluate_tool_budget_guard(
+                conv_id="conv-tool-subagent",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(transcript_subagent),
+                tool_call={"name": "read_file", "args": {"Path": str(target_file)}},
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
         )
         self.assertEqual(
-            auditor_deny_second.get("reason"),
-            build_subsequent_block_message(tool_display_tokens, 480_000, guard_mode="boundary-auditor"),
+            subagent_deny_second.get("reason"),
+            build_subsequent_block_message(tool_display_tokens, 480_000, guard_spec=custom_spec),
         )
 
-        with open(transcript_auditor, "a", encoding="utf-8") as f:
+        with open(transcript_subagent, "a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
                     {
@@ -1252,29 +1446,33 @@ class TestContextBudgetHooks(unittest.TestCase):
                 + "\n"
             )
 
-        auditor_post = evaluate_post_invocation_guard(
-            conv_id="conv-tool-auditor",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(transcript_auditor),
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
+        subagent_post = self._run_in_temp_cwd(
+            lambda: evaluate_post_invocation_guard(
+                conv_id="conv-tool-subagent",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(transcript_subagent),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
         )
         self.assertEqual(
-            auditor_post["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_premature_summary_continue_message(466_300, 480_000, guard_mode="boundary-auditor"),
+            subagent_post["injectSteps"][0]["systemMessage"]["systemMessage"],
+            build_premature_summary_continue_message(466_300, 480_000, guard_spec=custom_spec),
         )
 
-        auditor_stop = evaluate_stop_guard(
-            conv_id="conv-tool-auditor",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(transcript_auditor),
-            termination_reason="NO_TOOL_CALL",
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
+        subagent_stop = self._run_in_temp_cwd(
+            lambda: evaluate_stop_guard(
+                conv_id="conv-tool-subagent",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(transcript_subagent),
+                termination_reason="NO_TOOL_CALL",
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
         )
         self.assertEqual(
-            auditor_stop.get("reason"),
-            build_premature_summary_continue_message(466_300, 480_000, guard_mode="boundary-auditor"),
+            subagent_stop.get("reason"),
+            build_premature_summary_continue_message(466_300, 480_000, guard_spec=custom_spec),
         )
 
     def test_detect_guard_mode_subagent_preload_quoted_paths_and_stale_inputs(self) -> None:
@@ -1322,10 +1520,10 @@ class TestContextBudgetHooks(unittest.TestCase):
                 + "\n"
             )
 
-        self.assertEqual(detect_guard_mode(str(subagent_full)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(subagent_full)).mode, "boundary-plan")
         # Echoed subagent opening directive containing 'execute' cannot overwrite planner's boundary-plan state
         self.assertEqual(
-            detect_guard_mode(str(subagent_full), last_user_input=combined_prompt),
+            resolve_guard_spec(str(subagent_full), last_user_input=combined_prompt).mode,
             "boundary-plan",
         )
         # Deferred execute SKILL.md read in the next planner step without USER_INPUT still keeps boundary-plan
@@ -1345,7 +1543,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(subagent_full)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(subagent_full)).mode, "boundary-plan")
 
         subagent_warn = evaluate_budget_guard(
             conv_id="conv-subagent-preload",
@@ -1357,7 +1555,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         self.assertEqual(
             subagent_warn["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_warning_message(462_100, 480_000, guard_mode="boundary-plan"),
+            build_warning_message(462_100, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
         # Finalizing implementation_plan.md resets subagent guard mode back to default
@@ -1383,7 +1581,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(subagent_full)), "default")
+        self.assertEqual(resolve_guard_spec(str(subagent_full)).mode, "default")
 
         # 2. Non-planning subagent mentioning boundary-plan stays default even if directive is echoed in last_user_input
         research_transcript: Path = self.temp_dir / "research_subagent" / "transcript.jsonl"
@@ -1411,7 +1609,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         )
         full_echoed_research_prompt: str = research_prompt.replace("\n<truncated 50 bytes>\n", "\nfull middle details\n")
         self.assertEqual(
-            detect_guard_mode(str(research_transcript), last_user_input=full_echoed_research_prompt),
+            resolve_guard_spec(str(research_transcript), last_user_input=full_echoed_research_prompt).mode,
             "default",
         )
 
@@ -1433,7 +1631,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(compact_only)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(compact_only)).mode, "boundary-plan")
         with open(compact_only, "a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
@@ -1453,7 +1651,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(compact_only)), "default")
+        self.assertEqual(resolve_guard_spec(str(compact_only)).mode, "default")
 
         # 4. Stale last_user_input already in transcript does not override remediation boundary-plan; new differing input does
         remediation_transcript: Path = self.temp_dir / "remediation_stale" / "transcript_full.jsonl"
@@ -1472,8 +1670,8 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(remediation_transcript), last_user_input="/execute"), "boundary-plan")
-        self.assertEqual(detect_guard_mode(str(remediation_transcript), last_user_input="Proceed with /execute now"), "default")
+        self.assertEqual(resolve_guard_spec(str(remediation_transcript), last_user_input="/execute").mode, "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(remediation_transcript), last_user_input="Proceed with /execute now").mode, "default")
 
         # 5. Intervening neutral USER_INPUT after entering boundary-plan allows subsequent execute SKILL.md read to exit
         neutral_turn_transcript: Path = self.temp_dir / "neutral_turn" / "transcript_full.jsonl"
@@ -1493,7 +1691,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                 + "\n"
             )
             f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "start coding now"}) + "\n")
-        self.assertEqual(detect_guard_mode(str(neutral_turn_transcript)), "boundary-plan")
+        self.assertEqual(resolve_guard_spec(str(neutral_turn_transcript)).mode, "boundary-plan")
         with open(neutral_turn_transcript, "a", encoding="utf-8") as f:
             f.write(
                 json.dumps(
@@ -1507,24 +1705,40 @@ class TestContextBudgetHooks(unittest.TestCase):
                 )
                 + "\n"
             )
-        self.assertEqual(detect_guard_mode(str(neutral_turn_transcript)), "default")
+        self.assertEqual(resolve_guard_spec(str(neutral_turn_transcript)).mode, "default")
 
-    def test_code_reviewer_subagent_detects_locks_and_routes_budget_guards(self) -> None:
-        sec_directive: str = (
-            "Review security scope: src/auth/. Contract: /tmp/review-contract.md. "
-            "Execute your blind security review protocol and deliver security_review_report.md."
+    def test_multiple_subagent_references_lock_and_route_budget_guards_independently(self) -> None:
+        sec_heading: str = "Persist Lens One Checkpoint"
+        sec_body: str = "Write lens-1 findings to lens1.md before reading next batch."
+        sec_ref: Path = self._write_fixture_reference(
+            ".agents/plugins/audit/skills/review/references/lens-one.md",
+            sec_heading,
+            sec_body,
         )
-        arch_directive: str = (
-            "Review architecture-perf scope: src/engine/. Contract: /tmp/review-contract.md. "
-            "Execute your blind architecture-perf review protocol and deliver architecture_perf_review_report.md."
+        arch_heading: str = "Persist Lens Two Checkpoint"
+        arch_body: str = "Write lens-2 regime and findings to lens2.md before reading next batch."
+        arch_ref: Path = self._write_fixture_reference(
+            ".agents/plugins/audit/skills/review/references/lens-two.md",
+            arch_heading,
+            arch_body,
         )
 
-        # Direct detection from last_user_input before transcript flush works for both lenses
-        self.assertEqual(detect_guard_mode("", last_user_input=sec_directive), "code-reviewer")
-        self.assertEqual(detect_guard_mode("", last_user_input=arch_directive), "code-reviewer")
+        sec_directive: str = f"Review lens 1 scope: src/auth/. Instructions: {sec_ref}. Deliver lens1.md."
+        arch_directive: str = f"Review lens 2 scope: src/engine/. Instructions: {arch_ref}. Deliver lens2.md."
 
-        # Subagent transcript stays locked in code-reviewer across planner reads/writes and echoed directive
-        reviewer_transcript: Path = self.temp_dir / "code_reviewer_conv" / "transcript.jsonl"
+        # Direct detection from last_user_input before transcript flush works independently for each reference
+        sec_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec("", last_user_input=sec_directive)
+        )
+        arch_spec: GuardStep2Spec = self._run_in_temp_cwd(
+            lambda: resolve_guard_spec("", last_user_input=arch_directive)
+        )
+        self.assertEqual(sec_spec.mode, "subagent:lens-one")
+        self.assertEqual(arch_spec.mode, "subagent:lens-two")
+        self.assertNotEqual(sec_spec.body, arch_spec.body)
+
+        # Subagent transcript stays locked in its dynamic spec across planner reads/writes and /boundary-plan override
+        reviewer_transcript: Path = self.temp_dir / "lens_two_conv" / "transcript.jsonl"
         reviewer_transcript.parent.mkdir(parents=True, exist_ok=True)
         with open(reviewer_transcript, "w", encoding="utf-8") as f:
             f.write(
@@ -1552,39 +1766,42 @@ class TestContextBudgetHooks(unittest.TestCase):
                         "output_tokens": 200,
                         "tool_calls": [
                             {"name": "read_file", "args": {"Path": "/home/u/.gemini/antigravity-cli/skills/boundary-plan/SKILL.md"}},
-                            {"name": "write_file", "args": {"Path": "/tmp/brain/architecture_perf_review_report.md", "Content": "# Draft"}},
+                            {"name": "write_file", "args": {"Path": "/tmp/brain/lens2.md", "Content": "# Draft"}},
                         ],
                     }
                 )
                 + "\n"
             )
 
-        self.assertEqual(detect_guard_mode(str(reviewer_transcript)), "code-reviewer")
         self.assertEqual(
-            detect_guard_mode(str(reviewer_transcript), last_user_input=arch_directive),
-            "code-reviewer",
+            self._run_in_temp_cwd(lambda: resolve_guard_spec(str(reviewer_transcript))),
+            arch_spec,
         )
         self.assertEqual(
-            detect_guard_mode(str(reviewer_transcript), last_user_input="/boundary-plan override"),
-            "code-reviewer",
+            self._run_in_temp_cwd(
+                lambda: resolve_guard_spec(str(reviewer_transcript), last_user_input="/boundary-plan override")
+            ),
+            arch_spec,
         )
 
-        # PreInvocation guard (>=95%) routes to code-reviewer warning message
-        warn_res = evaluate_budget_guard(
-            conv_id="conv-code-reviewer-warn",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(reviewer_transcript),
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
-            last_user_input=arch_directive,
+        # PreInvocation guard (>=95%) routes to lens-two warning message
+        warn_res = self._run_in_temp_cwd(
+            lambda: evaluate_budget_guard(
+                conv_id="conv-lens-two-warn",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(reviewer_transcript),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+                last_user_input=arch_directive,
+            )
         )
         self.assertEqual(
             warn_res["injectSteps"][0]["systemMessage"]["systemMessage"],
-            build_warning_message(460_200, 480_000, guard_mode="code-reviewer"),
+            build_warning_message(460_200, 480_000, guard_spec=arch_spec),
         )
 
-        # PreToolUse guard (>=97.5%) denies first read call with code-reviewer warning message
-        sec_transcript: Path = self.temp_dir / "sec_reviewer_block" / "transcript.jsonl"
+        # PreToolUse guard (>=97.5%) denies first read call with lens-one warning message
+        sec_transcript: Path = self.temp_dir / "lens_one_block" / "transcript.jsonl"
         sec_transcript.parent.mkdir(parents=True, exist_ok=True)
         with open(sec_transcript, "w", encoding="utf-8") as f:
             f.write(
@@ -1621,13 +1838,15 @@ class TestContextBudgetHooks(unittest.TestCase):
         tool_call: dict[str, object] = {"name": "read_file", "args": {"Path": str(big_file)}}
         incoming_tokens = estimate_tool_call_tokens(tool_call)
         assert incoming_tokens is not None
-        block_res = evaluate_tool_budget_guard(
-            conv_id="conv-code-reviewer-block",
-            fallback_model_name="Gemini 4 Argon (High)",
-            transcript_path=str(sec_transcript),
-            tool_call=tool_call,
-            state_dir=self.state_dir,
-            thresholds_file=self.thresholds_file,
+        block_res = self._run_in_temp_cwd(
+            lambda: evaluate_tool_budget_guard(
+                conv_id="conv-lens-one-block",
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(sec_transcript),
+                tool_call=tool_call,
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
         )
         self.assertEqual(block_res["decision"], "deny")
         self.assertEqual(
@@ -1635,7 +1854,7 @@ class TestContextBudgetHooks(unittest.TestCase):
             build_warning_message(
                 max(466_100 + incoming_tokens, int(480_000 * 0.975)),
                 480_000,
-                guard_mode="code-reviewer",
+                guard_spec=sec_spec,
             ),
         )
 

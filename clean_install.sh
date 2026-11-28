@@ -25,6 +25,7 @@ CLEAN_PATHS=(
     "$TARGET_AGENTS/skills"
     "$TARGET_AGENTS/agents"
     "$TARGET_AGENTS/opencode"
+    "$HOME/.config/opencode/agents"
 )
 
 for dir in "${CLEAN_PATHS[@]}"; do

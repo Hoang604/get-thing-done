@@ -1,17 +1,17 @@
 ---
 name: residue-hunt
-description: Dispatch residue-hunter on a scope with a 5-minute budget, then collect its transition residue report
+description: Dispatch a self subagent following references/residue-hunter.md on a scope with a 5-minute budget, then collect its transition residue report
 disable-model-invocation: true
 ---
 
 ## 1. Dispatch
 
-Take the scope from the user's message: the paths they named, or `entire codebase` when they named none. Invoke `invoke_subagent` with:
-- **TypeName**: `residue-hunter`
+Take the scope from the user's message: the paths they named, or `entire codebase` when they named none. Resolve `<skill-dir>/references/residue-hunter.md` dynamically without reading it into Main Agent context, then invoke `invoke_subagent` with:
+- **TypeName**: `self`
 - **Role**: `Residue Hunter`
-- **Prompt**: `Scope: <scope>.`
+- **Prompt**: `Read and follow <skill-dir>/references/residue-hunter.md. Scope: <scope>.` (substitute `<skill-dir>` with this skill's directory).
 
-The prompt carries only the scope. The subagent already knows its job.
+The prompt carries only the reference path and scope; `references/residue-hunter.md` carries the rest of the protocol.
 
 *Completion criterion*: the subagent is running and you hold its conversation ID.
 
@@ -20,7 +20,7 @@ The prompt carries only the scope. The subagent already knows its job.
 In the same turn, call `schedule` with:
 - **DurationSeconds**: `300`
 - **TimerCondition**: `<subagent conversation ID>`
-- **Prompt**: `Budget exhausted: send the graceful stop to residue-hunter <subagent conversation ID>.`
+- **Prompt**: `Budget exhausted: send the graceful stop to Residue Hunter <subagent conversation ID>.`
 
 Then end your turn. If the subagent replies before the timer fires, the timer is cancelled. Skip to step 4.
 

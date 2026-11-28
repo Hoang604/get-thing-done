@@ -204,10 +204,10 @@ Compile or finalize the initial plan in `<Artifact Directory>/implementation_pla
 
 #### Subagent Spawn Directive (Post-Implementation)
 > [!IMPORTANT]
-> After completing initial Build (and after remediation when `execute`'s `Post-Remediation Gate` requires Round `<N>`), spawn `boundary-auditor` via `invoke_subagent`:
-> - **TypeName**: `boundary-auditor`
+> After completing initial Build (and after remediation when `execute`'s `Post-Remediation Gate` requires Round `<N>`), spawn a `self` subagent via `invoke_subagent` (resolve `<skill-dir>/references/boundary-auditor.md` dynamically without reading it into Main Agent context):
+> - **TypeName**: `self`
 > - **Role**: `Boundary Auditor`
-> - **Prompt**: `Audit boundary implementation plan at <plan-link> with implementation ledger at <ledger-link>. Execute your passive code inspection protocol and deliver audit_report_round_<N>.md.`
+> - **Prompt**: `Audit boundary implementation plan at <plan-link> with implementation ledger at <ledger-link>. Read and follow <resolved-path-to-boundary-auditor.md>. Execute your passive code inspection protocol and deliver audit_report_round_<N>.md.`
 >
 > *Invocation Contract:* Dispatch with this exact prompt structure. Do NOT append custom conversational steering.
 ````

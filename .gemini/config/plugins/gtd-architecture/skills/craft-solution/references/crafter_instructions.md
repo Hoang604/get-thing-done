@@ -113,26 +113,34 @@ Conclude the proposal with an executive comparison table contrasting Approach A 
      `<appDataDir>/brain/<subagent-id>/solution_proposal.md`
 
 2. **Audit & Convergence Loop (Fresh Auditor Invariant)**:
-   - Spawn a fresh `proposal-auditor` instance via `invoke_subagent`:
-     - `TypeName`: `proposal-auditor`
+   - Resolve `<skill-dir>/references/proposal-auditor.md` beside this `crafter_instructions.md` file without reading it into your own context, then spawn a fresh `self` subagent via `invoke_subagent`:
+     - `TypeName`: `self`
      - `Role`: `Proposal Auditor`
      - `Prompt`:
-       `Audit the architectural proposal located at: <appDataDir>/brain/<subagent-id>/solution_proposal.md`
-   - Wait for `proposal-auditor` to complete and read the `proposal_audit_report.md` path returned in its reply.
+       `Read and follow <resolved-path-to-proposal-auditor.md>. Audit the architectural proposal located at: <appDataDir>/brain/<subagent-id>/solution_proposal.md`
+   - Wait for the `Proposal Auditor` subagent to complete and read the `proposal_audit_report.md` path returned in its reply.
    - Evaluate the audit report:
      - **If Verdict is APPROVED (Zero Disparities)**:
        - Terminate loop immediately.
      - **If Disparities or Concerns Detected**:
        - Refine `<appDataDir>/brain/<subagent-id>/solution_proposal.md` adhering strictly to the **Disparity Remediation Protocol**:
          - **Claim Invariant**: Every disputed claim must either cite the concrete physical mechanism that makes violation impossible, or be retracted into an unmitigated operational trade-off.
-         - **Tier Calibration**: Quality tiers are governed exclusively by state-space representation rather than runtime branching. When `proposal-auditor` marks any claim backing an approach's Quality Tier as `FALSIFIED`, either add the concrete structural mechanism that enforces the claimed tier or lower the approach's Quality Tier to match what its code contracts physically guarantee, documenting the physical system barrier that prevents a higher tier.
+         - **Tier Calibration**: Quality tiers are governed exclusively by state-space representation rather than runtime branching. When the `Proposal Auditor` marks any claim backing an approach's Quality Tier as `FALSIFIED`, either add the concrete structural mechanism that enforces the claimed tier or lower the approach's Quality Tier to match what its code contracts physically guarantee, documenting the physical system barrier that prevents a higher tier.
          - **Polarity Invariant**: Remediation must never reduce the structural divergence between approaches. Approach A resolves findings strictly by bounding scope without increasing indirection; Approach B resolves findings strictly by deepening encapsulation without reducing interface depth.
        - **If all disparities are `Fact alignment` (zero `Design revision` disparities)**:
          - Terminate loop immediately after updating `solution_proposal.md`.
        - **If any disparity is `Design revision`**:
-         - Spawn a NEW, fresh `proposal-auditor` instance (Audit cycle 2).
+         - Spawn a NEW, fresh `Proposal Auditor` (`TypeName: self`) instance (Audit cycle 2).
    - **Hard Limit**: Maximum 2 audit cycles (up to 3 drafts total). Terminate loop immediately when zero `Design revision` disparities remain or hard limit is reached (after applying any remaining remediations to `solution_proposal.md`).
 
 3. **Final Handoff**:
    - Once the loop terminates, reply to the parent agent with strictly this single confirmation line:
      `Completed: Final solution_proposal.md delivered at <appDataDir>/brain/<subagent-id>/solution_proposal.md`
+
+---
+
+## 6. Compaction Checkpointing & Monotonic Resume
+
+- **Pre-Compaction Checkpoint (Persist Solution Proposal Draft First):** **When** a context-budget warning or 1-step deferral arrives before final convergence, before any non-persistence tool call, save to `<appDataDir>/brain/<subagent-id>/solution_proposal.md` (`write_file` first, `edit_file` or `write_file` `Overwrite: true` on updates) by ruling on each proposal section individually while holding others fixed: write every grounded reality fact, invariant, approach section, or audit remediation whose required reads are complete, and mark unfinished sections `PENDING` without guessing unread codebase constraints. Never spawn `Proposal Auditor` or emit the `Completed:` reply on a checkpoint, and run non-persistence calls only after this save returns. *Completion criterion*: every grounded proposal section or remediation is saved in `solution_proposal.md`, unfinished sections stay `PENDING`, and non-persistence calls run only after the save returns.
+- **Compaction `<summary>` Rules:** **When** prompted for `<summary>`, list `<appDataDir>/brain/<subagent-id>/solution_proposal.md` plus the next bounded batch of uninspected dependency/caller files (never settled files) in Section 2 (`Read-next working set`); in Section 3 (`Settled state and open work`), reference `solution_proposal.md` without restating saved sections, record the current audit cycle count and any unread audit-report path, carry verbatim `file:line` post-save facts, and pair each remaining file with the `PENDING` section it completes.
+- **Post-Compaction Resume Rules:** **When** resuming after compaction, read `solution_proposal.md` and `Read-next working set` in one batch, treat saved sections and Section 3 facts as closed evidence without re-reading settled files, fold post-save updates into `solution_proposal.md` concurrently with remaining reads, and spawn `Proposal Auditor` or emit the single `Completed:` line only once the draft or convergence loop is 100% complete.

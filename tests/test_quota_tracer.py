@@ -508,6 +508,682 @@ class TestQuotaTracer(unittest.TestCase):
             self.assertAlmostEqual(intervals[1].delta_pct, 0.5, places=6)
             self.assertIn("concurrent_conversations", intervals[1].confounders)
 
+    def test_stale_older_reset_time_poll_after_rollover_does_not_create_phantom_drop(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "trace.sqlite3"
+            rt_old = "2026-11-28T06:05:00Z"
+            rt_new = "2026-11-28T11:05:00Z"
+            # Window 1 drops 1.00 -> 0.70
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab1", q5h=1.00, q5h_reset=rt_old),
+                    now_ts=100.0,
+                ),
+                db_path=db,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="tab1", in_tok=1_000_000, q5h=0.70, q5h_reset=rt_old
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db,
+            )
+            # Window 2 starts after 5h reset at 0.99
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab2", q5h=0.99, q5h_reset=rt_new),
+                    now_ts=200.0,
+                ),
+                db_path=db,
+            )
+            # Stale poll from tab1 still reports old reset_time and old fraction 0.70
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab1", q5h=0.70, q5h_reset=rt_old),
+                    now_ts=205.0,
+                ),
+                db_path=db,
+            )
+            # Real usage in Window 2 drops 0.99 -> 0.98 ($3.00 for 1%)
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="tab2", in_tok=1_000_000, q5h=0.98, q5h_reset=rt_new
+                    ),
+                    now_ts=210.0,
+                ),
+                db_path=db,
+            )
+
+            intervals, windows_map = quota_tracer.build_intervals(
+                db_path=db, buckets=("gemini-5h",)
+            )
+            wins = windows_map[("alice@example.com", "Google AI Ultra", "gemini-5h")]
+            self.assertEqual(len(wins), 2)
+            self.assertAlmostEqual(wins[0].total_delta_pct, 30.0, places=5)
+            self.assertAlmostEqual(wins[1].total_delta_pct, 1.0, places=5)
+            self.assertEqual(len(intervals), 2)
+            self.assertAlmostEqual(intervals[1].delta_pct, 1.0, places=5)
+            self.assertAlmostEqual(intervals[1].cost_usd, 3.0, places=5)
+
+    def test_sync_transcripts_parallel_subagents_truncated_fallback_checkpoint_and_incremental(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            db = root / "trace.sqlite3"
+            brain = root / "brain"
+            rt = "2026-11-28T11:05:00Z"
+            # Parent main conversation in DB
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="parent-1", q5h=1.00, q5h_reset=rt),
+                    now_ts=1700000000.0,
+                ),
+                db_path=db,
+            )
+            # Parent step ($3.00 in) + quota drops 2% at ts=1700000100
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="parent-1",
+                        in_tok=1_000_000,
+                        q5h=0.98,
+                        q5h_reset=rt,
+                    ),
+                    now_ts=1700000100.0,
+                ),
+                db_path=db,
+            )
+
+            def _write_jsonl(path: Path, rows: list[dict[str, object]]) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+                )
+
+            csub_id = "11111111-1111-1111-1111-111111111111"
+            bsub_id = "22222222-2222-2222-2222-222222222222"
+            # Parent transcript: update_steps + 2 parallel invoke_subagent + traversal attempt
+            parent_compact: list[dict[str, object]] = [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2023-11-14T22:13:30Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0,
+                    "tool_calls": [
+                        {"name": "update_steps", "args": {}},
+                        {
+                            "name": "invoke_subagent",
+                            "args": {
+                                "TypeName": '"boundary-auditor"',
+                                "Role": '"Auditor"',
+                            },
+                        },
+                        {
+                            "name": "invoke_subagent",
+                            "args": {"TypeName": '"self"', "Role": '"Helper"'},
+                        },
+                        {
+                            "name": "invoke_subagent",
+                            "args": {"TypeName": '"evil"', "Role": '"Escape"'},
+                        },
+                    ],
+                },
+                {"step_index": 1, "type": "GENERIC", "content": "OK"},
+                # Truncated before conversationId in compact transcript.jsonl!
+                {
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "content": "Created the following subagent:\n{\n  \"convers",
+                    "truncated_fields": ["content"],
+                },
+                {
+                    "step_index": 3,
+                    "type": "GENERIC",
+                    "content": (
+                        "Created the following subagent:\n"
+                        + json.dumps({"conversationId": bsub_id})
+                    ),
+                },
+                {
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "content": (
+                        "Created the following subagent:\n"
+                        + json.dumps({"conversationId": "../escape"})
+                    ),
+                },
+            ]
+            parent_full = list(parent_compact)
+            parent_full[2] = {
+                "step_index": 2,
+                "type": "GENERIC",
+                "content": (
+                    "Created the following subagent:\n"
+                    + json.dumps({"conversationId": csub_id})
+                ),
+            }
+            p_logs = brain / "parent-1" / ".system_generated" / "logs"
+            _write_jsonl(p_logs / "transcript.jsonl", parent_compact)
+            _write_jsonl(p_logs / "transcript_full.jsonl", parent_full)
+
+            # Custom subagent: 1 PLANNER_RESPONSE ($3 in + $0.15 cache + $1.50 out = $4.65)
+            # + 1 CHECKPOINT with model=None inheriting gemini-4-neon-high ($1.50 out)
+            csub_rows: list[dict[str, object]] = [
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2023-11-14T22:13:40Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 1_000_000,
+                    "cache_read_tokens": 1_000_000,
+                    "output_tokens": 100_000,
+                },
+                {
+                    "step_index": 2,
+                    "type": "CHECKPOINT",
+                    "created_at": "2023-11-14T22:13:50Z",
+                    "model": None,
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 100_000,
+                },
+            ]
+            c_logs = brain / csub_id / ".system_generated" / "logs"
+            _write_jsonl(c_logs / "transcript.jsonl", csub_rows)
+
+            # Builtin subagent: $1.50 out
+            b_logs = brain / bsub_id / ".system_generated" / "logs"
+            _write_jsonl(
+                b_logs / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2023-11-14T22:13:45Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100_000,
+                    }
+                ],
+            )
+            # Traversal target outside brain/ must never be read
+            _write_jsonl(
+                root / "escape" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2023-11-14T22:13:46Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 9_000_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                    }
+                ],
+            )
+
+            s1 = quota_tracer.sync_transcripts(db_path=db, brain_dir=brain)
+            self.assertEqual(s1.discovered_subagents, 2)
+            self.assertEqual(s1.synced_steps, 3)
+
+            # Re-running with unchanged files must be an incremental no-op
+            s2 = quota_tracer.sync_transcripts(db_path=db, brain_dir=brain)
+            self.assertEqual(s2.synced_steps, 0)
+
+            intervals, windows_map = quota_tracer.build_intervals(
+                db_path=db, buckets=("gemini-5h",)
+            )
+            self.assertEqual(len(intervals), 1)
+            iv = intervals[0]
+            # Parent ($3 in) + csub ($3 in, $0.15 cr, $3 out) + bsub ($1.50 out)
+            self.assertAlmostEqual(iv.input_cost_usd, 6.0, places=5)
+            self.assertAlmostEqual(iv.cache_cost_usd, 0.15, places=5)
+            self.assertAlmostEqual(iv.output_cost_usd, 4.50, places=5)
+            self.assertAlmostEqual(iv.non_cache_cost_usd, 10.50, places=5)
+            self.assertAlmostEqual(iv.cost_usd, 10.65, places=5)
+            self.assertAlmostEqual(iv.main_cost_usd, 3.00, places=5)
+            self.assertAlmostEqual(iv.custom_sub_cost_usd, 6.15, places=5)
+            self.assertAlmostEqual(iv.builtin_sub_cost_usd, 1.50, places=5)
+            self.assertAlmostEqual(iv.non_cache_usd_per_pct, 5.25, places=5)
+            self.assertIn("subagent_active", iv.confounders)
+
+            win = windows_map[("alice@example.com", "Google AI Ultra", "gemini-5h")][0]
+            self.assertAlmostEqual(win.input_cost_usd, 6.0, places=5)
+            self.assertAlmostEqual(win.cache_cost_usd, 0.15, places=5)
+            self.assertAlmostEqual(win.output_cost_usd, 4.50, places=5)
+            self.assertAlmostEqual(win.custom_sub_cost_usd, 6.15, places=5)
+            self.assertAlmostEqual(win.window_non_cache_usd_per_pct, 5.25, places=5)
+
+            # Append a new step to child while parent transcript stays untouched
+            csub_rows.append(
+                {
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2023-11-14T22:13:55Z",
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 100_000,
+                }
+            )
+            _write_jsonl(c_logs / "transcript.jsonl", csub_rows)
+            s3 = quota_tracer.sync_transcripts(db_path=db, brain_dir=brain)
+            self.assertEqual(s3.synced_steps, 3)
+
+            intervals_after, _ = quota_tracer.build_intervals(
+                db_path=db, buckets=("gemini-5h",)
+            )
+            self.assertAlmostEqual(intervals_after[0].custom_sub_cost_usd, 7.65, places=5)
+            self.assertAlmostEqual(intervals_after[0].output_cost_usd, 6.00, places=5)
+
+    def test_sync_transcripts_untracked_fail_closed_multi_account_and_single_account_import(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            brain = root / "brain"
+            rt = "2026-11-28T11:05:00Z"
+            untracked_log = (
+                brain / "untracked-conv" / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            untracked_log.parent.mkdir(parents=True, exist_ok=True)
+            untracked_log.write_text(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2023-11-14T22:13:40Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1_000_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Single-account DB -> imports untracked transcript
+            db_single = root / "single.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(email="only@example.com", conv_id="m1", q5h=1.00, q5h_reset=rt),
+                    now_ts=1700000000.0,
+                ),
+                db_path=db_single,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(email="only@example.com", conv_id="m1", q5h=0.99, q5h_reset=rt),
+                    now_ts=1700000100.0,
+                ),
+                db_path=db_single,
+            )
+            res_single = quota_tracer.sync_transcripts(
+                db_path=db_single, brain_dir=brain, include_untracked=True
+            )
+            self.assertFalse(res_single.skipped_untracked_multi_account)
+            self.assertEqual(res_single.synced_steps, 1)
+            ivs_single, _ = quota_tracer.build_intervals(
+                db_path=db_single, buckets=("gemini-5h",)
+            )
+            self.assertAlmostEqual(ivs_single[0].untracked_cost_usd, 3.0, places=5)
+
+            # Multi-account DB -> must fail closed and refuse untracked import
+            db_multi = root / "multi.sqlite3"
+            for acct in ("a@example.com", "b@example.com"):
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(email=acct, conv_id=f"m-{acct}", q5h=1.00, q5h_reset=rt),
+                        now_ts=1700000000.0,
+                    ),
+                    db_path=db_multi,
+                )
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(email=acct, conv_id=f"m-{acct}", q5h=0.99, q5h_reset=rt),
+                        now_ts=1700000100.0,
+                    ),
+                    db_path=db_multi,
+                )
+            res_multi = quota_tracer.sync_transcripts(
+                db_path=db_multi, brain_dir=brain, include_untracked=True
+            )
+            self.assertTrue(res_multi.skipped_untracked_multi_account)
+            self.assertEqual(res_multi.synced_steps, 0)
+
+    def test_subagent_multiplier_detects_1x_vs_4x_across_drifting_windows_and_cli_export(
+        self,
+    ) -> None:
+        def _run_scenario(csub_mult: float) -> tuple[quota_tracer.BucketReport, list[dict[str, str]]]:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                db = root / "trace.sqlite3"
+                brain = root / "brain"
+                csub_1 = "aaaa1111-1111-1111-1111-111111111111"
+                csub_2 = "bbbb2222-2222-2222-2222-222222222222"
+
+                # Window 1 baseline: $2/1% (main $6 in -> 3% drop)
+                # Window 1 custom phase: main $1.50 (in) + csub $3.00 (out)
+                rt1 = "2026-11-28T06:00:00Z"
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(conv_id="p1", q5h=1.00, q5h_reset=rt1),
+                        now_ts=1700000000.0,
+                    ),
+                    db_path=db,
+                )
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(conv_id="p1", in_tok=2_000_000, q5h=0.97, q5h_reset=rt1),
+                        now_ts=1700000020.0,
+                    ),
+                    db_path=db,
+                )
+                # Custom phase in window 1: expected delta = (1.50 + csub_mult * 3.00) / 2.0
+                d1 = (1.50 + csub_mult * 3.00) / 2.0
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="p1",
+                            in_tok=500_000,
+                            q5h=0.97 - d1 / 100.0,
+                            q5h_reset=rt1,
+                        ),
+                        now_ts=1700000060.0,
+                    ),
+                    db_path=db,
+                )
+
+                # Window 2 baseline drifts to $1/1% (main $3 in -> 3% drop)
+                # Window 2 custom phase: main $1.50 (in) + csub $6.00 (out)
+                rt2 = "2026-11-28T11:00:00Z"
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(conv_id="p1", q5h=1.00, q5h_reset=rt2),
+                        now_ts=1700001000.0,
+                    ),
+                    db_path=db,
+                )
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(conv_id="p1", in_tok=1_000_000, q5h=0.97, q5h_reset=rt2),
+                        now_ts=1700001020.0,
+                    ),
+                    db_path=db,
+                )
+                d2 = (1.50 + csub_mult * 6.00) / 1.0
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="p1",
+                            in_tok=500_000,
+                            q5h=0.97 - d2 / 100.0,
+                            q5h_reset=rt2,
+                        ),
+                        now_ts=1700001060.0,
+                    ),
+                    db_path=db,
+                )
+
+                # Write parent + 2 custom subagent transcripts
+                p_log = brain / "p1" / ".system_generated" / "logs" / "transcript.jsonl"
+                p_log.parent.mkdir(parents=True, exist_ok=True)
+                p_log.write_text(
+                    "\n".join(
+                        json.dumps(r)
+                        for r in [
+                            {
+                                "step_index": 0,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": "2023-11-14T22:13:45Z",
+                                "model": "gemini-4-neon-high",
+                                "tool_calls": [
+                                    {
+                                        "name": "invoke_subagent",
+                                        "args": {"TypeName": '"security-reviewer"', "Role": '"R1"'},
+                                    }
+                                ],
+                            },
+                            {
+                                "step_index": 1,
+                                "type": "GENERIC",
+                                "content": "Created the following subagent:\n"
+                                + json.dumps({"conversationId": csub_1}),
+                            },
+                            {
+                                "step_index": 2,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": "2023-11-14T22:30:25Z",
+                                "model": "gemini-4-neon-high",
+                                "tool_calls": [
+                                    {
+                                        "name": "invoke_subagent",
+                                        "args": {"TypeName": '"boundary-auditor"', "Role": '"R2"'},
+                                    }
+                                ],
+                            },
+                            {
+                                "step_index": 3,
+                                "type": "GENERIC",
+                                "content": "Created the following subagent:\n"
+                                + json.dumps({"conversationId": csub_2}),
+                            },
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                for cid, iso_ts, out_tok in [
+                    (csub_1, "2023-11-14T22:13:50Z", 200_000),  # $3.00 out
+                    (csub_2, "2023-11-14T22:30:40Z", 400_000),  # $6.00 out
+                ]:
+                    c_log = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                    c_log.parent.mkdir(parents=True, exist_ok=True)
+                    c_log.write_text(
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": iso_ts,
+                                "model": "gemini-4-neon-high",
+                                "input_tokens": 0,
+                                "cache_read_tokens": 0,
+                                "output_tokens": out_tok,
+                            }
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+
+                self.assertEqual(
+                    quota_tracer.main(["sync", "--db", str(db), "--brain-dir", str(brain)]),
+                    0,
+                )
+                csv_out = root / "out.csv"
+                self.assertEqual(
+                    quota_tracer.main(
+                        [
+                            "report",
+                            "--db",
+                            str(db),
+                            "--brain-dir",
+                            str(brain),
+                            "--window",
+                            "5h",
+                            "--export",
+                            "csv",
+                            "--export-path",
+                            str(csv_out),
+                        ]
+                    ),
+                    0,
+                )
+                csv_rows = list(csv.DictReader(io.StringIO(csv_out.read_text(encoding="utf-8"))))
+                reports, _ = quota_tracer.build_reports(db_path=db, buckets=("gemini-5h",))
+                return reports[0], csv_rows
+
+        rep_1x, rows_1x = _run_scenario(1.0)
+        self.assertIsNotNone(rep_1x.subagent_multiplier)
+        assert rep_1x.subagent_multiplier is not None
+        self.assertEqual(rep_1x.subagent_multiplier.windows_used, 2)
+        self.assertAlmostEqual(rep_1x.subagent_multiplier.implied_k_total, 1.0, places=4)
+        self.assertAlmostEqual(rep_1x.subagent_multiplier.implied_k_non_cache, 1.0, places=4)
+        self.assertAlmostEqual(
+            rep_1x.subagent_multiplier.custom_phase_delta_pct,
+            rep_1x.subagent_multiplier.expected_delta_1x,
+            places=4,
+        )
+        self.assertEqual(len(rows_1x), 4)
+        self.assertAlmostEqual(float(rows_1x[1]["custom_sub_cost_usd"]), 3.0, places=4)
+        self.assertAlmostEqual(float(rows_1x[1]["input_cost_usd"]), 1.5, places=4)
+        self.assertAlmostEqual(float(rows_1x[1]["output_cost_usd"]), 3.0, places=4)
+        self.assertEqual({r.label for r in rep_1x.agent_type_spend}, {"security-reviewer", "boundary-auditor"})
+
+        rep_4x, _ = _run_scenario(4.0)
+        self.assertIsNotNone(rep_4x.subagent_multiplier)
+        assert rep_4x.subagent_multiplier is not None
+        self.assertEqual(rep_4x.subagent_multiplier.windows_used, 2)
+        self.assertAlmostEqual(rep_4x.subagent_multiplier.implied_k_total, 4.0, places=4)
+        self.assertAlmostEqual(rep_4x.subagent_multiplier.implied_k_non_cache, 4.0, places=4)
+        self.assertAlmostEqual(
+            rep_4x.subagent_multiplier.custom_phase_delta_pct,
+            rep_4x.subagent_multiplier.expected_delta_4x,
+            places=4,
+        )
+
+    def test_subagent_multiplier_baseline_resists_external_burn_outlier_in_same_window(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            db = root / "trace.sqlite3"
+            brain = root / "brain"
+            rt = "2026-11-28T11:05:00Z"
+            csub_id = "cccc3333-3333-3333-3333-333333333333"
+
+            # Anchor
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="p1", q5h=1.00, q5h_reset=rt),
+                    now_ts=1700000000.0,
+                ),
+                db_path=db,
+            )
+            # 3 clean baseline intervals at exactly $6.00/1% ($0.60 in -> 0.10% drop each)
+            cur_f = 1.00
+            for idx in range(1, 4):
+                cur_f -= 0.001
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="p1",
+                            in_tok=200_000 + idx,
+                            q5h=cur_f,
+                            q5h_reset=rt,
+                        ),
+                        now_ts=1700000000.0 + idx * 10.0,
+                    ),
+                    db_path=db,
+                )
+            # 1 huge external-burn outlier in same window: CLI only $0.20 in, but quota drops 2.00% ($0.10/1%)
+            cur_f -= 0.020
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="p1",
+                        in_tok=66_667,
+                        q5h=cur_f,
+                        q5h_reset=rt,
+                    ),
+                    now_ts=1700000040.0,
+                ),
+                db_path=db,
+            )
+            # Custom subagent phase billed at 4x: main $0.60 (0.10%) + custom_sub $3.00 (4x -> 2.00%) = 2.10%
+            cur_f -= 0.021
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="p1",
+                        in_tok=200_000,
+                        q5h=cur_f,
+                        q5h_reset=rt,
+                    ),
+                    now_ts=1700000060.0,
+                ),
+                db_path=db,
+            )
+
+            p_log = brain / "p1" / ".system_generated" / "logs" / "transcript.jsonl"
+            p_log.parent.mkdir(parents=True, exist_ok=True)
+            p_log.write_text(
+                "\n".join(
+                    json.dumps(r)
+                    for r in [
+                        {
+                            "step_index": 0,
+                            "type": "PLANNER_RESPONSE",
+                            "created_at": "2023-11-14T22:14:05Z",
+                            "model": "gemini-4-neon-high",
+                            "tool_calls": [
+                                {
+                                    "name": "invoke_subagent",
+                                    "args": {
+                                        "TypeName": '"boundary-auditor"',
+                                        "Role": '"Auditor"',
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "step_index": 1,
+                            "type": "GENERIC",
+                            "content": "Created the following subagent:\n"
+                            + json.dumps({"conversationId": csub_id}),
+                        },
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            c_log = brain / csub_id / ".system_generated" / "logs" / "transcript.jsonl"
+            c_log.parent.mkdir(parents=True, exist_ok=True)
+            c_log.write_text(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2023-11-14T22:14:10Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 200_000,  # $3.00 out
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            quota_tracer.sync_transcripts(db_path=db, brain_dir=brain)
+            reports, _ = quota_tracer.build_reports(db_path=db, buckets=("gemini-5h",))
+            sm = reports[0].subagent_multiplier
+            self.assertIsNotNone(sm)
+            assert sm is not None
+            self.assertAlmostEqual(sm.baseline_usd_per_pct, 6.0, places=2)
+            self.assertAlmostEqual(sm.implied_k_total, 4.0, places=2)
+            self.assertAlmostEqual(sm.expected_delta_4x, 2.10, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

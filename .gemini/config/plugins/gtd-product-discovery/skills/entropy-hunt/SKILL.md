@@ -38,8 +38,8 @@ Locate the latest specification file on disk:
 
 ### 2. Stage 1: Codebase Reality Audit (Subagent)
 
-Spawn `codebase-auditor` via `invoke_subagent` passing exclusively this prompt with zero additions:
-`Target specification: <absolute_path_to_spec>`
+Resolve `<skill-dir>/references/codebase-auditor.md` dynamically without reading it into Main Agent context, then spawn a `self` subagent via `invoke_subagent` (`TypeName: self`, `Role: Codebase Auditor`) passing exclusively this prompt with zero additions:
+`Read and follow <skill-dir>/references/codebase-auditor.md. Target specification: <absolute_path_to_spec>`
 
 Completion criterion: The subagent completes execution and emits its audit artifact.
 

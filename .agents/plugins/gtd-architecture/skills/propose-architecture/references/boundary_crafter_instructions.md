@@ -93,16 +93,16 @@ When drafting two competing approaches, conclude `draft_proposal.md` with a sing
 ## 5. Verification Loop & Final Delivery
 
 1. **Adjudication & Verification**:
-   - Spawn an `architecture-adjudicator` instance via `invoke_subagent`:
-     - `TypeName`: `architecture-adjudicator`
+   - Resolve `<skill-dir>/references/architecture-adjudicator.md` beside this `boundary_crafter_instructions.md` file without reading it into your own context, then spawn a fresh `self` subagent via `invoke_subagent`:
+     - `TypeName`: `self`
      - `Role`: `Architecture Adjudicator`
      - `Prompt`:
-       `Adjudicate draft proposal at: <appDataDir>/brain/<subagent-id>/draft_proposal.md with task context: <task-file-path>`
+       `Read and follow <resolved-path-to-architecture-adjudicator.md>. Adjudicate draft proposal at: <appDataDir>/brain/<subagent-id>/draft_proposal.md with task context: <task-file-path>`
    - Evaluate the adjudicator report:
      - **If `CIRCUIT_BREAKER_TRIGGERED`**: Kill the adjudicator via `manage_subagents`, halt execution, and escalate the contradiction and artifact link to the Orchestrator.
      - **If `HUMAN_DECISION_REQUIRED`**: Kill the adjudicator via `manage_subagents`, pause execution, and escalate the unsettled external priority and candidate consequences to the Orchestrator. Wait for the user's ruling via `send_message`, then adopt the chosen candidate and apply any required contract refinements below.
      - **If `Contract Verdict` is `APPROVED`**: Kill the adjudicator via `manage_subagents` and proceed to Final Delivery.
-     - **If `Contract Verdict` is `REFINED`**: Kill the adjudicator via `manage_subagents`. **When** `architecture-adjudicator` returns `Contract Verdict: REFINED`, classify each required adjustment individually while holding the rest fixed by a single test: an adjustment is a `Design revision` whenever applying it changes any commitment the boundary makes across its interface or any mechanism enforcing that commitment (including any `Transition Seam` or its `sunset trigger`); an adjustment is `Fact alignment` whenever it corrects a statement or reference to a pre-existing fact while leaving every design commitment and enforcing mechanism unchanged. Apply `Fact alignment` adjustments directly and deliver; whenever any adjustment is a `Design revision`, revise `draft_proposal.md` and spawn one fresh `architecture-adjudicator` pass, capping total verification at two passes per boundary (after which kill the adjudicator, apply any remaining fixes, and deliver).
+     - **If `Contract Verdict` is `REFINED`**: Kill the adjudicator via `manage_subagents`. **When** the `Architecture Adjudicator` returns `Contract Verdict: REFINED`, classify each required adjustment individually while holding the rest fixed by a single test: an adjustment is a `Design revision` whenever applying it changes any commitment the boundary makes across its interface or any mechanism enforcing that commitment (including any `Transition Seam` or its `sunset trigger`); an adjustment is `Fact alignment` whenever it corrects a statement or reference to a pre-existing fact while leaving every design commitment and enforcing mechanism unchanged. Apply `Fact alignment` adjustments directly and deliver; whenever any adjustment is a `Design revision`, revise `draft_proposal.md` and spawn one fresh `Architecture Adjudicator` (`TypeName: self`) pass, capping total verification at two passes per boundary (after which kill the adjudicator, apply any remaining fixes, and deliver).
      - **If Adjudicator identifies a forced upstream leak**: Escalate via `CONTRACT_CHANGE_REQUEST` (Section 3) to the Orchestrator instead of shipping a degraded contract.
 
 2. **Final Workspace Delivery**:
@@ -112,3 +112,11 @@ When drafting two competing approaches, conclude `draft_proposal.md` with a sing
      `Completed: Final proposal and contract delivered on .gtd/<task-name>/<boundary_name>/proposal.md and .gtd/<task-name>/<boundary_name>/contract.md`
 
 - **Completion Criterion**: Adjudication converged within the two-pass cap, `.gtd/<task-name>/<boundary_name>/proposal.md` and `contract.md` are delivered, and the single confirmation line is sent to the Orchestrator.
+
+---
+
+## 6. Compaction Checkpointing & Monotonic Resume
+
+- **Pre-Compaction Checkpoint (Persist Boundary Draft Proposal First):** **When** a context-budget warning or 1-step deferral arrives before final workspace delivery, before any non-persistence tool call, save to `<appDataDir>/brain/<subagent-id>/draft_proposal.md` (`write_file` first, `edit_file` or `write_file` `Overwrite: true` on updates) by ruling on each boundary section individually while holding others fixed: write every verified anchor, consumer job, invariant, and candidate section whose required reads are complete, and mark unfinished sections `PENDING` without guessing unread constraints. Never spawn `Architecture Adjudicator`, write `.gtd/<task-name>/<boundary_name>/proposal.md` or `contract.md`, or emit the `Completed:` reply on a checkpoint, and run non-persistence calls only after this save returns. *Completion criterion*: every grounded section is saved in `draft_proposal.md`, final `.gtd/` files stay untouched, and non-persistence calls run only after the save returns.
+- **Compaction `<summary>` Rules:** **When** prompted for `<summary>`, list `<appDataDir>/brain/<subagent-id>/draft_proposal.md` plus the next bounded batch of uninspected anchors or upstream contracts (never settled files) in Section 2 (`Read-next working set`); in Section 3 (`Settled state and open work`), reference `draft_proposal.md` without restating saved sections, record the active adjudication pass count and any pending escalation (`CONTRACT_CHANGE_REQUEST` / `HUMAN_DECISION_REQUIRED`), carry verbatim `file:line` post-save facts, and pair each remaining target with the `PENDING` section it resolves.
+- **Post-Compaction Resume Rules:** **When** resuming after compaction, read `draft_proposal.md` and `Read-next working set` in one batch, treat saved sections and Section 3 facts as closed evidence without re-reading settled files, fold post-save updates into `draft_proposal.md` concurrently with remaining reads, and spawn `Architecture Adjudicator` or write final `.gtd/` `proposal.md`/`contract.md` and emit `Completed:` only once the preceding step is 100% complete.

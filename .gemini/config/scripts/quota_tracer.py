@@ -8,20 +8,32 @@ import csv
 import io
 import json
 import math
+import re
 import sqlite3
 import statistics
 import sys
 import time
+from collections import deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Sequence
 
 DEFAULT_DB_PATH: Path = Path.home() / ".gemini" / "quota_trace.sqlite3"
+DEFAULT_BRAIN_DIR: Path = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 GEMINI_BUCKETS: tuple[str, str] = ("gemini-5h", "gemini-weekly")
 FRACTION_EPSILON: float = 1e-9
 RESET_TIME_JITTER_SECONDS: float = 120.0
 SUBAGENT_LOG_INTERVAL_SECONDS: float = 30.0
+BUILTIN_SUBAGENT_TYPES: frozenset[str] = frozenset(
+    {"self", "research", "image-generator"}
+)
+_CONV_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_UUID_RE: re.Pattern[str] = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
+)
+_CREATED_SUBAGENT_MARKER: str = "Created the following subagent:"
+_EFFORT_SUFFIXES: tuple[str, ...] = ("xhigh", "high", "medium", "low")
 
 
 @dataclass(frozen=True)
@@ -122,6 +134,57 @@ class IngestPayload:
 
 
 @dataclass(frozen=True)
+class SyncSummary:
+    scanned_parents: int
+    discovered_subagents: int
+    synced_conversations: int
+    synced_steps: int
+    skipped_untracked_multi_account: bool
+
+
+@dataclass(frozen=True)
+class AgentSpendRow:
+    label: str
+    agent_kind: str
+    step_count: int
+    input_tokens: int
+    cache_read_tokens: int
+    output_tokens: int
+    input_cost_usd: float
+    cache_cost_usd: float
+    output_cost_usd: float
+    total_cost_usd: float
+
+
+@dataclass(frozen=True)
+class SubagentMultiplierSummary:
+    windows_used: int
+    baseline_intervals: int
+    custom_sub_intervals: int
+    baseline_delta_pct: float
+    baseline_total_usd: float
+    baseline_non_cache_usd: float
+    custom_phase_delta_pct: float
+    custom_sub_usd: float
+    custom_sub_non_cache_usd: float
+    other_usd_in_custom_phases: float
+    other_non_cache_usd_in_custom_phases: float
+    # None when baseline_delta_pct <= 0.
+    baseline_usd_per_pct: float | None
+    # None when baseline_delta_pct <= 0.
+    baseline_non_cache_usd_per_pct: float | None
+    # None when baseline_usd_per_pct is None or <= 0.
+    expected_delta_1x: float | None
+    # None when baseline_usd_per_pct is None or <= 0.
+    expected_delta_4x: float | None
+    # None when custom_sub_usd <= 0 or baseline_usd_per_pct is None.
+    implied_k_total: float | None
+    # None when custom_sub_non_cache_usd <= 0 or baseline_non_cache_usd_per_pct is None.
+    implied_k_non_cache: float | None
+    verdict: str
+
+
+@dataclass(frozen=True)
 class QuotaInterval:
     email: str
     plan_tier: str
@@ -145,11 +208,27 @@ class QuotaInterval:
     # None when any Gemini step in the interval uses a model without pricing.
     cost_usd: float | None
     # None when cost_usd is None.
+    input_cost_usd: float | None
+    # None when cost_usd is None.
+    cache_cost_usd: float | None
+    # None when cost_usd is None.
+    output_cost_usd: float | None
+    # None when cost_usd is None.
+    non_cache_cost_usd: float | None
+    # None when cost_usd is None.
     usd_per_pct: float | None
+    # None when non_cache_cost_usd is None.
+    non_cache_usd_per_pct: float | None
     tokens_per_pct: float
     cache_ratio: float
     output_ratio: float
     quota_zone: str
+    main_cost_usd: float
+    custom_sub_cost_usd: float
+    builtin_sub_cost_usd: float
+    untracked_cost_usd: float
+    custom_sub_non_cache_usd: float
+    custom_sub_share: float
     confounders: tuple[str, ...]
     unpriced_models: tuple[str, ...]
 
@@ -192,12 +271,21 @@ class WindowReconciliation:
     end_fraction: float
     total_delta_pct: float
     total_cost_usd: float
+    input_cost_usd: float
+    cache_cost_usd: float
+    output_cost_usd: float
+    main_cost_usd: float
+    custom_sub_cost_usd: float
+    builtin_sub_cost_usd: float
+    untracked_cost_usd: float
     total_tokens: int
     clean_intervals: int
     confounded_intervals: int
     unpriced_intervals: int
     # None when total_delta_pct <= 0.
     window_usd_per_pct: float | None
+    # None when total_delta_pct <= 0.
+    window_non_cache_usd_per_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -241,6 +329,10 @@ class BucketReport:
     tokens_per_pct_stats: DistributionStats | None
     factor_breakdowns: dict[str, tuple[FactorRow, ...]]
     windows: tuple[WindowReconciliation, ...]
+    agent_spend: tuple[AgentSpendRow, ...]
+    agent_type_spend: tuple[AgentSpendRow, ...]
+    # None when no custom subagent spend exists in this bucket.
+    subagent_multiplier: SubagentMultiplierSummary | None
     anomalies: tuple[AnomalyRecord, ...]
     quantization: QuantizationSummary
 
@@ -270,20 +362,34 @@ def lookup_gemini_pricing(model_name: str) -> ModelPricing | None:
     return None
 
 
+def compute_step_cost_breakdown(
+    model_name: str,
+    input_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+) -> tuple[float, float, float] | None:
+    pricing: ModelPricing | None = lookup_gemini_pricing(model_name)
+    if pricing is None:
+        return None
+    return (
+        (input_tokens * pricing.input_per_m) / 1_000_000.0,
+        (cache_read_tokens * pricing.cache_read_per_m) / 1_000_000.0,
+        (output_tokens * pricing.output_per_m) / 1_000_000.0,
+    )
+
+
 def compute_step_cost_usd(
     model_name: str,
     input_tokens: int,
     cache_read_tokens: int,
     output_tokens: int,
 ) -> float | None:
-    pricing: ModelPricing | None = lookup_gemini_pricing(model_name)
-    if pricing is None:
+    parts: tuple[float, float, float] | None = compute_step_cost_breakdown(
+        model_name, input_tokens, cache_read_tokens, output_tokens
+    )
+    if parts is None:
         return None
-    return (
-        input_tokens * pricing.input_per_m
-        + cache_read_tokens * pricing.cache_read_per_m
-        + output_tokens * pricing.output_per_m
-    ) / 1_000_000.0
+    return parts[0] + parts[1] + parts[2]
 
 
 def _parse_non_negative_int(val: object) -> int | None:
@@ -508,6 +614,38 @@ def _connect_db(db_path: Path) -> sqlite3.Connection:
             last_reset_time TEXT,
             PRIMARY KEY (email, plan_tier, bucket)
         );
+
+        CREATE TABLE IF NOT EXISTS transcript_convs (
+            conversation_id TEXT PRIMARY KEY,
+            email TEXT NOT NULL,
+            plan_tier TEXT NOT NULL,
+            parent_conversation_id TEXT NOT NULL,
+            agent_kind TEXT NOT NULL,
+            agent_type TEXT NOT NULL,
+            role TEXT NOT NULL,
+            last_mtime REAL NOT NULL,
+            last_size INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS transcript_steps (
+            conversation_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            ts REAL NOT NULL,
+            email TEXT NOT NULL,
+            plan_tier TEXT NOT NULL,
+            agent_kind TEXT NOT NULL,
+            agent_type TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            model_family TEXT NOT NULL,
+            effort TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cache_read_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            exceeds_200k INTEGER NOT NULL,
+            PRIMARY KEY (conversation_id, step_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_transcript_steps_email_ts
+            ON transcript_steps(email, ts);
         """
     )
     return conn
@@ -685,6 +823,514 @@ def ingest_payload(payload: IngestPayload, db_path: Path = DEFAULT_DB_PATH) -> b
     return inserted
 
 
+def _extract_effort_from_model(model_name: str) -> str:
+    lowered: str = model_name.strip().lower()
+    if not lowered:
+        return ""
+    for suffix in _EFFORT_SUFFIXES:
+        if lowered.endswith(f"-{suffix}") or lowered.endswith(f"({suffix})"):
+            return suffix
+    return ""
+
+
+def _resolve_brain_log_path(
+    brain_dir: Path, conversation_id: str, filename: str
+) -> Path | None:
+    if not _CONV_ID_RE.match(conversation_id):
+        return None
+    base: Path = brain_dir.resolve()
+    candidate: Path = (
+        base / conversation_id / ".system_generated" / "logs" / filename
+    ).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def _read_full_line_content(
+    full_path: Path | None, line_index: int
+) -> str | None:
+    if full_path is None:
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8") as fh:
+            for idx, raw_line in enumerate(fh):
+                if idx == line_index:
+                    obj: object = json.loads(raw_line)
+                    if isinstance(obj, dict):
+                        content_obj: object = obj.get("content")
+                        if isinstance(content_obj, str):
+                            return content_obj
+                    return None
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _extract_child_id_from_content(content: str, parent_cid: str) -> str | None:
+    marker_pos: int = content.find(_CREATED_SUBAGENT_MARKER)
+    if marker_pos < 0:
+        return None
+    tail: str = content[marker_pos + len(_CREATED_SUBAGENT_MARKER) :]
+    brace_start: int = tail.find("{")
+    brace_end: int = tail.rfind("}")
+    if 0 <= brace_start < brace_end:
+        try:
+            payload: object = json.loads(tail[brace_start : brace_end + 1])
+            if isinstance(payload, dict):
+                cid_obj: object = payload.get("conversationId") or payload.get(
+                    "conversation_id"
+                )
+                if (
+                    isinstance(cid_obj, str)
+                    and _CONV_ID_RE.match(cid_obj.strip())
+                    and cid_obj.strip() != parent_cid
+                ):
+                    return cid_obj.strip()
+        except json.JSONDecodeError:
+            pass
+    for match in _UUID_RE.findall(tail):
+        if match != parent_cid:
+            return match
+    return None
+
+
+def _classify_subagent_kind(type_name: str) -> str:
+    if type_name.strip().lower() in BUILTIN_SUBAGENT_TYPES:
+        return "builtin_sub"
+    return "custom_sub"
+
+
+def _parse_transcript_file(
+    transcript_path: Path,
+    full_path: Path | None,
+    conversation_id: str,
+    collect_steps: bool,
+) -> tuple[list[tuple[str, str, str]], list[tuple[int, float, str, str, str, int, int, int, int]]]:
+    """Return (child_edges[(child_cid, type_name, role)], steps[(step_index, ts, model, fam, effort, in, cr, out, ex200k)])."""
+    records: list[tuple[int, dict[str, object]]] = []
+    try:
+        with transcript_path.open("r", encoding="utf-8") as fh:
+            for idx, raw_line in enumerate(fh):
+                text: str = raw_line.strip()
+                if not text:
+                    continue
+                try:
+                    obj: object = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    records.append((idx, obj))
+    except OSError:
+        return [], []
+
+    child_edges: list[tuple[str, str, str]] = []
+    seen_children: set[str] = set()
+    steps: list[tuple[int, float, str, str, str, int, int, int, int]] = []
+    last_model: str = ""
+
+    for pos, (line_idx, obj) in enumerate(records):
+        rec_type: object = obj.get("type")
+        if rec_type == "PLANNER_RESPONSE":
+            model_obj: object = obj.get("model")
+            if isinstance(model_obj, str) and model_obj.strip():
+                last_model = model_obj.strip()
+
+            tcs_obj: object = obj.get("tool_calls")
+            invoke_calls: list[tuple[str, str]] = []
+            if isinstance(tcs_obj, list):
+                for tc in tcs_obj:
+                    if not isinstance(tc, dict) or tc.get("name") != "invoke_subagent":
+                        continue
+                    args_obj: object = tc.get("args")
+                    if not isinstance(args_obj, dict):
+                        args_obj = tc.get("arguments")
+                    if isinstance(args_obj, str):
+                        try:
+                            args_obj = json.loads(args_obj)
+                        except json.JSONDecodeError:
+                            args_obj = {}
+                    type_name: str = ""
+                    role: str = ""
+                    if isinstance(args_obj, dict):
+                        tn_raw: object = args_obj.get("TypeName") or args_obj.get(
+                            "type_name"
+                        )
+                        if isinstance(tn_raw, str):
+                            type_name = tn_raw.strip().strip('"')
+                        role_raw: object = args_obj.get("Role") or args_obj.get("role")
+                        if isinstance(role_raw, str):
+                            role = role_raw.strip().strip('"')
+                    invoke_calls.append((type_name, role))
+
+            if invoke_calls:
+                child_ids: list[str] = []
+                for next_pos in range(pos + 1, len(records)):
+                    next_line_idx, next_obj = records[next_pos]
+                    if next_obj.get("type") == "PLANNER_RESPONSE":
+                        break
+                    if next_obj.get("type") != "GENERIC":
+                        continue
+                    content_obj: object = next_obj.get("content")
+                    content: str = content_obj if isinstance(content_obj, str) else ""
+                    if _CREATED_SUBAGENT_MARKER not in content:
+                        continue
+                    child_cid: str | None = _extract_child_id_from_content(
+                        content, conversation_id
+                    )
+                    if child_cid is None:
+                        full_content: str | None = _read_full_line_content(
+                            full_path, next_line_idx
+                        )
+                        if full_content is not None:
+                            child_cid = _extract_child_id_from_content(
+                                full_content, conversation_id
+                            )
+                    if child_cid is not None:
+                        child_ids.append(child_cid)
+
+                for call_idx, (type_name, role) in enumerate(invoke_calls):
+                    if call_idx < len(child_ids):
+                        cid_found: str = child_ids[call_idx]
+                        if cid_found not in seen_children:
+                            seen_children.add(cid_found)
+                            child_edges.append((cid_found, type_name, role))
+
+        if collect_steps and rec_type in ("PLANNER_RESPONSE", "CHECKPOINT"):
+            ts_val: float | None = _parse_iso_epoch(
+                str(obj.get("created_at"))
+                if isinstance(obj.get("created_at"), str)
+                else None
+            )
+            if ts_val is None:
+                continue
+            in_tok: int | None = _parse_non_negative_int(obj.get("input_tokens", 0))
+            cr_tok: int | None = _parse_non_negative_int(
+                obj.get("cache_read_tokens", 0)
+            )
+            out_tok: int | None = _parse_non_negative_int(obj.get("output_tokens", 0))
+            if in_tok is None or cr_tok is None or out_tok is None:
+                continue
+            if (in_tok + cr_tok + out_tok) <= 0:
+                continue
+            step_idx_val: int | None = _parse_non_negative_int(obj.get("step_index"))
+            step_index: int = step_idx_val if step_idx_val is not None else line_idx
+            model_raw: object = obj.get("model")
+            model_name: str = (
+                model_raw.strip()
+                if isinstance(model_raw, str) and model_raw.strip()
+                else last_model
+            )
+            if model_name:
+                last_model = model_name
+            ex200k: int = 1 if (in_tok + cr_tok) > 200_000 else 0
+            steps.append(
+                (
+                    step_index,
+                    ts_val,
+                    model_name,
+                    classify_model_family(model_name),
+                    _extract_effort_from_model(model_name),
+                    in_tok,
+                    cr_tok,
+                    out_tok,
+                    ex200k,
+                )
+            )
+
+    return child_edges, steps
+
+
+def sync_transcripts(
+    db_path: Path = DEFAULT_DB_PATH,
+    brain_dir: Path = DEFAULT_BRAIN_DIR,
+    include_untracked: bool = False,
+) -> SyncSummary:
+    """Sync subagent (and optional single-account untracked) transcript usage into SQLite."""
+    if not db_path.is_file() or not brain_dir.is_dir():
+        return SyncSummary(0, 0, 0, 0, False)
+
+    conn: sqlite3.Connection = _connect_db(db_path)
+    try:
+        main_convs: dict[str, tuple[str, str]] = {}
+        for row in conn.execute(
+            """
+            SELECT conversation_id, email, plan_tier FROM usage_steps
+            UNION
+            SELECT conversation_id, email, plan_tier FROM quota_snapshots
+            """
+        ).fetchall():
+            cid: str = str(row["conversation_id"])
+            email: str = str(row["email"])
+            tier: str = str(row["plan_tier"])
+            if cid not in main_convs or (not main_convs[cid][1] and tier):
+                main_convs[cid] = (email, tier)
+
+        usage_step_cids: set[str] = {
+            str(r["conversation_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT conversation_id FROM usage_steps"
+            ).fetchall()
+        }
+
+        existing_meta: dict[str, sqlite3.Row] = {
+            str(r["conversation_id"]): r
+            for r in conn.execute("SELECT * FROM transcript_convs").fetchall()
+        }
+
+        queue: deque[tuple[str, str, str, str, str, str, str]] = deque()
+        queued: set[str] = set()
+
+        for cid, (email, tier) in main_convs.items():
+            if cid not in queued:
+                queued.add(cid)
+                queue.append((cid, email, tier, "", "main", "main", ""))
+
+        # Re-enqueue previously discovered subagents so still-running children update even if their parent is idle.
+        for cid, row in existing_meta.items():
+            if cid not in queued and str(row["parent_conversation_id"]):
+                queued.add(cid)
+                queue.append(
+                    (
+                        cid,
+                        str(row["email"]),
+                        str(row["plan_tier"]),
+                        str(row["parent_conversation_id"]),
+                        str(row["agent_kind"]),
+                        str(row["agent_type"]),
+                        str(row["role"]),
+                    )
+                )
+
+        skipped_untracked_multi_account: bool = False
+        untracked_candidates: list[tuple[str, str, str]] = []
+        if include_untracked:
+            accounts: list[sqlite3.Row] = conn.execute(
+                "SELECT DISTINCT email, plan_tier FROM quota_snapshots"
+            ).fetchall()
+            if len(accounts) == 1:
+                only_email: str = str(accounts[0]["email"])
+                only_tier: str = str(accounts[0]["plan_tier"])
+                ts_row: sqlite3.Row | None = conn.execute(
+                    "SELECT MIN(ts) AS min_ts FROM quota_snapshots"
+                ).fetchone()
+                min_snap_ts: float = (
+                    float(ts_row["min_ts"])
+                    if ts_row is not None and ts_row["min_ts"] is not None
+                    else 0.0
+                )
+                for log_file in sorted(
+                    brain_dir.glob("*/.system_generated/logs/transcript.jsonl")
+                ):
+                    try:
+                        st_mtime: float = log_file.stat().st_mtime
+                    except OSError:
+                        continue
+                    if min_snap_ts > 0.0 and st_mtime < (min_snap_ts - 3600.0):
+                        continue
+                    untracked_cid: str = log_file.parents[2].name
+                    if (
+                        untracked_cid not in usage_step_cids
+                        and _CONV_ID_RE.match(untracked_cid)
+                    ):
+                        untracked_candidates.append(
+                            (untracked_cid, only_email, only_tier)
+                        )
+            elif len(accounts) > 1:
+                skipped_untracked_multi_account = True
+
+        scanned_parents: int = 0
+        discovered_subagents: int = 0
+        synced_conversations: int = 0
+        synced_steps: int = 0
+        visited: set[str] = set()
+        untracked_enqueued: bool = False
+
+        with conn:
+            while True:
+                if not queue:
+                    if untracked_enqueued or not untracked_candidates:
+                        break
+                    untracked_enqueued = True
+                    for u_cid, u_email, u_tier in untracked_candidates:
+                        if u_cid not in visited:
+                            queue.append(
+                                (
+                                    u_cid,
+                                    u_email,
+                                    u_tier,
+                                    "",
+                                    "untracked_main",
+                                    "untracked_main",
+                                    "",
+                                )
+                            )
+                    if not queue:
+                        break
+
+                (
+                    cid,
+                    email,
+                    plan_tier,
+                    parent_cid,
+                    agent_kind,
+                    agent_type,
+                    role,
+                ) = queue.popleft()
+                if cid in visited:
+                    continue
+                visited.add(cid)
+
+                t_path: Path | None = _resolve_brain_log_path(
+                    brain_dir, cid, "transcript.jsonl"
+                )
+                if t_path is None:
+                    continue
+
+                try:
+                    stat_res = t_path.stat()
+                except OSError:
+                    continue
+                mtime: float = float(stat_res.st_mtime)
+                size: int = int(stat_res.st_size)
+
+                prev_row: sqlite3.Row | None = existing_meta.get(cid)
+                unchanged: bool = (
+                    prev_row is not None
+                    and abs(float(prev_row["last_mtime"]) - mtime) < 1e-6
+                    and int(prev_row["last_size"]) == size
+                    and str(prev_row["agent_kind"]) == agent_kind
+                    and str(prev_row["agent_type"]) == agent_type
+                )
+                if unchanged:
+                    continue
+
+                if agent_kind == "main":
+                    scanned_parents += 1
+
+                collect_steps: bool = cid not in usage_step_cids and agent_kind != "main"
+                full_path: Path | None = _resolve_brain_log_path(
+                    brain_dir, cid, "transcript_full.jsonl"
+                )
+                child_edges, parsed_steps = _parse_transcript_file(
+                    t_path, full_path, cid, collect_steps=collect_steps
+                )
+
+                for child_cid, child_type, child_role in child_edges:
+                    child_kind: str = _classify_subagent_kind(child_type)
+                    if child_cid not in existing_meta:
+                        discovered_subagents += 1
+                    if child_cid not in visited:
+                        queue.append(
+                            (
+                                child_cid,
+                                email,
+                                plan_tier,
+                                cid,
+                                child_kind,
+                                child_type or child_kind,
+                                child_role,
+                            )
+                        )
+
+                if collect_steps and parsed_steps:
+                    conn.executemany(
+                        """
+                        INSERT INTO transcript_steps (
+                            conversation_id, step_index, ts, email, plan_tier,
+                            agent_kind, agent_type, model_name, model_family,
+                            effort, input_tokens, cache_read_tokens,
+                            output_tokens, exceeds_200k
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(conversation_id, step_index) DO UPDATE SET
+                            ts = excluded.ts,
+                            email = excluded.email,
+                            plan_tier = excluded.plan_tier,
+                            agent_kind = excluded.agent_kind,
+                            agent_type = excluded.agent_type,
+                            model_name = excluded.model_name,
+                            model_family = excluded.model_family,
+                            effort = excluded.effort,
+                            input_tokens = excluded.input_tokens,
+                            cache_read_tokens = excluded.cache_read_tokens,
+                            output_tokens = excluded.output_tokens,
+                            exceeds_200k = excluded.exceeds_200k
+                        """,
+                        [
+                            (
+                                cid,
+                                step_idx,
+                                step_ts,
+                                email,
+                                plan_tier,
+                                agent_kind,
+                                agent_type,
+                                m_name,
+                                m_fam,
+                                eff,
+                                in_t,
+                                cr_t,
+                                out_t,
+                                ex200k,
+                            )
+                            for (
+                                step_idx,
+                                step_ts,
+                                m_name,
+                                m_fam,
+                                eff,
+                                in_t,
+                                cr_t,
+                                out_t,
+                                ex200k,
+                            ) in parsed_steps
+                        ],
+                    )
+                    synced_steps += len(parsed_steps)
+
+                conn.execute(
+                    """
+                    INSERT INTO transcript_convs (
+                        conversation_id, email, plan_tier, parent_conversation_id,
+                        agent_kind, agent_type, role, last_mtime, last_size
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(conversation_id) DO UPDATE SET
+                        email = excluded.email,
+                        plan_tier = excluded.plan_tier,
+                        parent_conversation_id = excluded.parent_conversation_id,
+                        agent_kind = excluded.agent_kind,
+                        agent_type = excluded.agent_type,
+                        role = excluded.role,
+                        last_mtime = excluded.last_mtime,
+                        last_size = excluded.last_size
+                    """,
+                    (
+                        cid,
+                        email,
+                        plan_tier,
+                        parent_cid,
+                        agent_kind,
+                        agent_type,
+                        role,
+                        mtime,
+                        size,
+                    ),
+                )
+                synced_conversations += 1
+
+        return SyncSummary(
+            scanned_parents=scanned_parents,
+            discovered_subagents=discovered_subagents,
+            synced_conversations=synced_conversations,
+            synced_steps=synced_steps,
+            skipped_untracked_multi_account=skipped_untracked_multi_account,
+        )
+    finally:
+        conn.close()
+
+
 def _quota_zone_label(start_fraction: float) -> str:
     pct: float = start_fraction * 100.0
     if pct >= 80.0:
@@ -765,6 +1411,111 @@ def _window_key(reset_time: str | None, fallback_ts: float) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _MergedStep:
+    ts: float
+    email: str
+    plan_tier: str
+    conversation_id: str
+    model_name: str
+    effort: str
+    input_tokens: int
+    cache_read_tokens: int
+    cache_create_tokens: int
+    output_tokens: int
+    exceeds_200k: int
+    running_subagents: int
+    agent_kind: str
+    agent_type: str
+
+
+def _load_merged_gemini_steps(
+    conn: sqlite3.Connection,
+    email_filter: str | None,
+    since_ts: float | None,
+) -> list[_MergedStep]:
+    usage_clauses: list[str] = ["model_family = 'gemini'"]
+    usage_params: list[object] = []
+    if email_filter is not None:
+        usage_clauses.append("email = ?")
+        usage_params.append(email_filter)
+    if since_ts is not None:
+        usage_clauses.append("ts >= ?")
+        usage_params.append(since_ts)
+
+    usage_rows: list[sqlite3.Row] = conn.execute(
+        f"SELECT ts, email, plan_tier, conversation_id, model_name, effort, "
+        f"input_tokens, cache_read_tokens, cache_create_tokens, output_tokens, "
+        f"exceeds_200k, running_subagents "
+        f"FROM usage_steps WHERE {' AND '.join(usage_clauses)} ORDER BY ts, id",
+        usage_params,
+    ).fetchall()
+
+    usage_cids: set[str] = {str(r["conversation_id"]) for r in usage_rows}
+    merged: list[_MergedStep] = [
+        _MergedStep(
+            ts=float(r["ts"]),
+            email=str(r["email"]),
+            plan_tier=str(r["plan_tier"]),
+            conversation_id=str(r["conversation_id"]),
+            model_name=str(r["model_name"]),
+            effort=str(r["effort"]),
+            input_tokens=int(r["input_tokens"]),
+            cache_read_tokens=int(r["cache_read_tokens"]),
+            cache_create_tokens=int(r["cache_create_tokens"]),
+            output_tokens=int(r["output_tokens"]),
+            exceeds_200k=int(r["exceeds_200k"]),
+            running_subagents=int(r["running_subagents"]),
+            agent_kind="main",
+            agent_type="main",
+        )
+        for r in usage_rows
+    ]
+
+    t_clauses: list[str] = ["model_family = 'gemini'"]
+    t_params: list[object] = []
+    if email_filter is not None:
+        t_clauses.append("email = ?")
+        t_params.append(email_filter)
+    if since_ts is not None:
+        t_clauses.append("ts >= ?")
+        t_params.append(since_ts)
+
+    t_rows: list[sqlite3.Row] = conn.execute(
+        f"SELECT ts, email, plan_tier, conversation_id, agent_kind, agent_type, "
+        f"model_name, effort, input_tokens, cache_read_tokens, output_tokens, "
+        f"exceeds_200k "
+        f"FROM transcript_steps WHERE {' AND '.join(t_clauses)} ORDER BY ts, step_index",
+        t_params,
+    ).fetchall()
+
+    for r in t_rows:
+        cid: str = str(r["conversation_id"])
+        if cid in usage_cids:
+            continue
+        merged.append(
+            _MergedStep(
+                ts=float(r["ts"]),
+                email=str(r["email"]),
+                plan_tier=str(r["plan_tier"]),
+                conversation_id=cid,
+                model_name=str(r["model_name"]),
+                effort=str(r["effort"]),
+                input_tokens=int(r["input_tokens"]),
+                cache_read_tokens=int(r["cache_read_tokens"]),
+                cache_create_tokens=0,
+                output_tokens=int(r["output_tokens"]),
+                exceeds_200k=int(r["exceeds_200k"]),
+                running_subagents=0,
+                agent_kind=str(r["agent_kind"]),
+                agent_type=str(r["agent_type"]),
+            )
+        )
+
+    merged.sort(key=lambda item: item.ts)
+    return merged
+
+
 def build_intervals(
     db_path: Path = DEFAULT_DB_PATH,
     email_filter: str | None = None,
@@ -792,18 +1543,9 @@ def build_intervals(
             params,
         ).fetchall()
 
-        step_clauses: list[str] = ["model_family = 'gemini'"]
-        step_params: list[object] = []
-        if email_filter is not None:
-            step_clauses.append("email = ?")
-            step_params.append(email_filter)
-        if since_ts is not None:
-            step_clauses.append("ts >= ?")
-            step_params.append(since_ts)
-        steps_rows: list[sqlite3.Row] = conn.execute(
-            f"SELECT * FROM usage_steps WHERE {' AND '.join(step_clauses)} ORDER BY ts, id",
-            step_params,
-        ).fetchall()
+        merged_steps: list[_MergedStep] = _load_merged_gemini_steps(
+            conn, email_filter, since_ts
+        )
 
         sub_clauses: list[str] = []
         sub_params: list[object] = []
@@ -821,9 +1563,9 @@ def build_intervals(
     finally:
         conn.close()
 
-    steps_by_email: dict[str, list[sqlite3.Row]] = {}
-    for row in steps_rows:
-        steps_by_email.setdefault(str(row["email"]), []).append(row)
+    steps_by_email: dict[str, list[_MergedStep]] = {}
+    for step in merged_steps:
+        steps_by_email.setdefault(step.email, []).append(step)
 
     subs_by_email: dict[str, list[float]] = {}
     for row in sub_rows:
@@ -841,23 +1583,49 @@ def build_intervals(
     all_intervals: list[QuotaInterval] = []
     windows_map: dict[tuple[str, str, str], list[WindowReconciliation]] = {}
 
-    for (email, plan_tier, bucket), group in grouped_snaps.items():
-        email_steps: list[sqlite3.Row] = steps_by_email.get(email, [])
+    for (email, plan_tier, bucket), raw_group in grouped_snaps.items():
+        email_steps: list[_MergedStep] = steps_by_email.get(email, [])
         email_subs: list[float] = subs_by_email.get(email, [])
 
-        # Group snapshots into continuous reset windows, then track monotonic drops inside each window.
-        win_start_idx: int = 0
-        win_min_f: float = float(group[0]["remaining_fraction"]) if group else 1.0
-        window_spans: list[tuple[int, int]] = []
-        for idx in range(1, len(group)):
-            prev_s: sqlite3.Row = group[idx - 1]
-            curr_s: sqlite3.Row = group[idx]
+        # Discard stale-tab snapshots carrying an older reset_time after a rollover,
+        # then partition into continuous reset windows.
+        windows_snaps: list[list[sqlite3.Row]] = []
+        latest_rt_ep: float | None = None
+        current_win: list[sqlite3.Row] = []
+        win_min_f: float = 1.0
+
+        for curr_s in raw_group:
             curr_f: float = float(curr_s["remaining_fraction"])
-            prev_rt: str | None = (
-                str(prev_s["reset_time"]) if prev_s["reset_time"] is not None else None
-            )
             curr_rt: str | None = (
                 str(curr_s["reset_time"]) if curr_s["reset_time"] is not None else None
+            )
+            curr_rt_ep: float | None = _parse_iso_epoch(curr_rt)
+
+            if not current_win:
+                current_win.append(curr_s)
+                win_min_f = curr_f
+                if curr_rt_ep is not None:
+                    latest_rt_ep = curr_rt_ep
+                continue
+
+            if curr_rt_ep is not None and latest_rt_ep is not None:
+                if curr_rt_ep < latest_rt_ep - RESET_TIME_JITTER_SECONDS:
+                    # Stale tab poll from an expired reset window; ignore to prevent phantom drops.
+                    continue
+                if curr_rt_ep > latest_rt_ep + RESET_TIME_JITTER_SECONDS:
+                    windows_snaps.append(current_win)
+                    current_win = [curr_s]
+                    win_min_f = curr_f
+                    latest_rt_ep = curr_rt_ep
+                    continue
+                current_win.append(curr_s)
+                if curr_f < win_min_f:
+                    win_min_f = curr_f
+                continue
+
+            prev_s: sqlite3.Row = current_win[-1]
+            prev_rt: str | None = (
+                str(prev_s["reset_time"]) if prev_s["reset_time"] is not None else None
             )
             rt_changed: bool = _reset_time_changed(prev_rt, curr_rt)
             no_rt_reset: bool = (
@@ -865,18 +1633,27 @@ def build_intervals(
                 and curr_f > win_min_f + 0.05
             )
             if rt_changed or no_rt_reset:
-                window_spans.append((win_start_idx, idx - 1))
-                win_start_idx = idx
+                windows_snaps.append(current_win)
+                current_win = [curr_s]
                 win_min_f = curr_f
-            elif curr_f < win_min_f:
-                win_min_f = curr_f
-        if group:
-            window_spans.append((win_start_idx, len(group) - 1))
+                if curr_rt_ep is not None:
+                    latest_rt_ep = curr_rt_ep
+            else:
+                current_win.append(curr_s)
+                if curr_f < win_min_f:
+                    win_min_f = curr_f
+                if curr_rt_ep is not None and (
+                    latest_rt_ep is None or curr_rt_ep > latest_rt_ep
+                ):
+                    latest_rt_ep = curr_rt_ep
+
+        if current_win:
+            windows_snaps.append(current_win)
 
         win_reconciliations: list[WindowReconciliation] = []
-        for w_lo, w_hi in window_spans:
-            first_snap: sqlite3.Row = group[w_lo]
-            last_snap: sqlite3.Row = group[w_hi]
+        for win_group in windows_snaps:
+            first_snap: sqlite3.Row = win_group[0]
+            last_snap: sqlite3.Row = win_group[-1]
             w_key: str = _window_key(
                 str(last_snap["reset_time"])
                 if last_snap["reset_time"] is not None
@@ -889,8 +1666,7 @@ def build_intervals(
             anchor_f: float = float(anchor_snap["remaining_fraction"])
             stale_conv_ids: set[str] = set()
 
-            for i in range(w_lo + 1, w_hi + 1):
-                curr_s = group[i]
+            for curr_s in win_group[1:]:
                 curr_f = float(curr_s["remaining_fraction"])
                 if curr_f > anchor_f + FRACTION_EPSILON:
                     # Stale out-of-order quota poll within the same reset window; do not double-count.
@@ -903,8 +1679,8 @@ def build_intervals(
                 start_ts: float = float(anchor_snap["ts"])
                 end_ts: float = float(curr_s["ts"])
 
-                iv_steps: list[sqlite3.Row] = [
-                    s for s in email_steps if start_ts < float(s["ts"]) <= end_ts
+                iv_steps: list[_MergedStep] = [
+                    s for s in email_steps if start_ts < s.ts <= end_ts
                 ]
                 sub_in_range: bool = any(start_ts <= t <= end_ts for t in email_subs)
 
@@ -913,54 +1689,93 @@ def build_intervals(
                     confounders.append("zero_observed_usage")
 
                 conv_ids: tuple[str, ...] = tuple(
-                    sorted({str(s["conversation_id"]) for s in iv_steps})
+                    sorted({s.conversation_id for s in iv_steps})
                 )
                 all_active_convs: set[str] = set(conv_ids) | stale_conv_ids
                 if len(all_active_convs) > 1:
                     confounders.append("concurrent_conversations")
 
+                has_sub_steps: bool = any(
+                    s.agent_kind in ("custom_sub", "builtin_sub") for s in iv_steps
+                )
                 if (
                     sub_in_range
+                    or has_sub_steps
                     or int(curr_s["running_subagents"]) > 0
-                    or any(int(s["running_subagents"]) > 0 for s in iv_steps)
+                    or any(s.running_subagents > 0 for s in iv_steps)
                 ):
                     confounders.append("subagent_active")
 
-                in_tok: int = sum(int(s["input_tokens"]) for s in iv_steps)
-                cr_tok: int = sum(int(s["cache_read_tokens"]) for s in iv_steps)
-                cc_tok: int = sum(int(s["cache_create_tokens"]) for s in iv_steps)
-                out_tok: int = sum(int(s["output_tokens"]) for s in iv_steps)
+                in_tok: int = sum(s.input_tokens for s in iv_steps)
+                cr_tok: int = sum(s.cache_read_tokens for s in iv_steps)
+                cc_tok: int = sum(s.cache_create_tokens for s in iv_steps)
+                out_tok: int = sum(s.output_tokens for s in iv_steps)
                 total_tok: int = in_tok + cr_tok + cc_tok + out_tok
 
                 unpriced: set[str] = set()
-                cost_acc: float = 0.0
+                in_cost_acc: float = 0.0
+                cr_cost_acc: float = 0.0
+                out_cost_acc: float = 0.0
+                main_cost_acc: float = 0.0
+                csub_cost_acc: float = 0.0
+                csub_nc_acc: float = 0.0
+                bsub_cost_acc: float = 0.0
+                untracked_cost_acc: float = 0.0
+
                 for s in iv_steps:
-                    m_name: str = str(s["model_name"])
-                    step_cost: float | None = compute_step_cost_usd(
-                        m_name,
-                        int(s["input_tokens"]),
-                        int(s["cache_read_tokens"]),
-                        int(s["output_tokens"]),
+                    parts: tuple[float, float, float] | None = (
+                        compute_step_cost_breakdown(
+                            s.model_name,
+                            s.input_tokens,
+                            s.cache_read_tokens,
+                            s.output_tokens,
+                        )
                     )
-                    if step_cost is None:
-                        unpriced.add(m_name or "<unknown>")
+                    if parts is None:
+                        unpriced.add(s.model_name or "<unknown>")
                     else:
-                        cost_acc += step_cost
+                        s_in_usd, s_cr_usd, s_out_usd = parts
+                        s_tot_usd: float = s_in_usd + s_cr_usd + s_out_usd
+                        in_cost_acc += s_in_usd
+                        cr_cost_acc += s_cr_usd
+                        out_cost_acc += s_out_usd
+                        if s.agent_kind == "custom_sub":
+                            csub_cost_acc += s_tot_usd
+                            csub_nc_acc += s_in_usd + s_out_usd
+                        elif s.agent_kind == "builtin_sub":
+                            bsub_cost_acc += s_tot_usd
+                        elif s.agent_kind == "untracked_main":
+                            untracked_cost_acc += s_tot_usd
+                        else:
+                            main_cost_acc += s_tot_usd
 
                 if unpriced:
                     confounders.append("unpriced_model")
                     cost_usd: float | None = None
+                    in_cost_usd: float | None = None
+                    cr_cost_usd: float | None = None
+                    out_cost_usd: float | None = None
+                    non_cache_cost_usd: float | None = None
                     usd_per_pct: float | None = None
+                    non_cache_usd_per_pct: float | None = None
+                    custom_sub_share: float = 0.0
                 else:
-                    cost_usd = cost_acc
-                    usd_per_pct = cost_acc / delta_pct
+                    cost_usd = in_cost_acc + cr_cost_acc + out_cost_acc
+                    in_cost_usd = in_cost_acc
+                    cr_cost_usd = cr_cost_acc
+                    out_cost_usd = out_cost_acc
+                    non_cache_cost_usd = in_cost_acc + out_cost_acc
+                    usd_per_pct = cost_usd / delta_pct
+                    non_cache_usd_per_pct = non_cache_cost_usd / delta_pct
+                    custom_sub_share = (
+                        (csub_cost_acc / cost_usd) if cost_usd > 0.0 else 0.0
+                    )
 
                 models_set: set[str] = {
                     (
                         pricing.canonical_name
-                        if (pricing := lookup_gemini_pricing(str(s["model_name"])))
-                        is not None
-                        else str(s["model_name"]) or "<unknown>"
+                        if (pricing := lookup_gemini_pricing(s.model_name)) is not None
+                        else s.model_name or "<unknown>"
                     )
                     for s in iv_steps
                 }
@@ -972,7 +1787,7 @@ def build_intervals(
                     model_label = "<mixed>"
 
                 efforts_set: set[str] = {
-                    (str(s["effort"]) or "<unspecified>") for s in iv_steps
+                    (s.effort or "<unspecified>") for s in iv_steps
                 }
                 if not efforts_set:
                     effort_label: str = "<none>"
@@ -981,7 +1796,7 @@ def build_intervals(
                 else:
                     effort_label = "<mixed>"
 
-                ex_vals: set[int] = {int(s["exceeds_200k"]) for s in iv_steps}
+                ex_vals: set[int] = {s.exceeds_200k for s in iv_steps}
                 if not ex_vals:
                     ex_label: str = "<none>"
                 elif ex_vals == {1}:
@@ -1016,11 +1831,22 @@ def build_intervals(
                     output_tokens=out_tok,
                     total_tokens=total_tok,
                     cost_usd=cost_usd,
+                    input_cost_usd=in_cost_usd,
+                    cache_cost_usd=cr_cost_usd,
+                    output_cost_usd=out_cost_usd,
+                    non_cache_cost_usd=non_cache_cost_usd,
                     usd_per_pct=usd_per_pct,
+                    non_cache_usd_per_pct=non_cache_usd_per_pct,
                     tokens_per_pct=total_tok / delta_pct,
                     cache_ratio=cache_ratio,
                     output_ratio=output_ratio,
                     quota_zone=_quota_zone_label(anchor_f),
+                    main_cost_usd=main_cost_acc,
+                    custom_sub_cost_usd=csub_cost_acc,
+                    builtin_sub_cost_usd=bsub_cost_acc,
+                    untracked_cost_usd=untracked_cost_acc,
+                    custom_sub_non_cache_usd=csub_nc_acc,
+                    custom_sub_share=custom_sub_share,
                     confounders=tuple(confounders),
                     unpriced_models=tuple(sorted(unpriced)),
                 )
@@ -1034,8 +1860,32 @@ def build_intervals(
                 float(first_snap["remaining_fraction"]) - anchor_f
             ) * 100.0
             if total_w_delta > FRACTION_EPSILON * 100.0 or win_intervals:
+                priced_ivs: list[QuotaInterval] = [
+                    iv for iv in win_intervals if iv.cost_usd is not None
+                ]
                 priced_cost: float = sum(
-                    iv.cost_usd for iv in win_intervals if iv.cost_usd is not None
+                    iv.cost_usd for iv in priced_ivs if iv.cost_usd is not None
+                )
+                win_in_cost: float = sum(
+                    iv.input_cost_usd
+                    for iv in priced_ivs
+                    if iv.input_cost_usd is not None
+                )
+                win_cr_cost: float = sum(
+                    iv.cache_cost_usd
+                    for iv in priced_ivs
+                    if iv.cache_cost_usd is not None
+                )
+                win_out_cost: float = sum(
+                    iv.output_cost_usd
+                    for iv in priced_ivs
+                    if iv.output_cost_usd is not None
+                )
+                win_main_cost: float = sum(iv.main_cost_usd for iv in priced_ivs)
+                win_csub_cost: float = sum(iv.custom_sub_cost_usd for iv in priced_ivs)
+                win_bsub_cost: float = sum(iv.builtin_sub_cost_usd for iv in priced_ivs)
+                win_untracked_cost: float = sum(
+                    iv.untracked_cost_usd for iv in priced_ivs
                 )
                 total_w_tokens: int = sum(iv.total_tokens for iv in win_intervals)
                 clean_cnt: int = sum(1 for iv in win_intervals if iv.is_clean)
@@ -1046,6 +1896,11 @@ def build_intervals(
                 win_usd_per_pct: float | None = (
                     (priced_cost / total_w_delta) if total_w_delta > 0.0 else None
                 )
+                win_nc_per_pct: float | None = (
+                    ((win_in_cost + win_out_cost) / total_w_delta)
+                    if total_w_delta > 0.0
+                    else None
+                )
                 win_reconciliations.append(
                     WindowReconciliation(
                         window_reset_time=w_key,
@@ -1055,11 +1910,19 @@ def build_intervals(
                         end_fraction=anchor_f,
                         total_delta_pct=max(0.0, total_w_delta),
                         total_cost_usd=priced_cost,
+                        input_cost_usd=win_in_cost,
+                        cache_cost_usd=win_cr_cost,
+                        output_cost_usd=win_out_cost,
+                        main_cost_usd=win_main_cost,
+                        custom_sub_cost_usd=win_csub_cost,
+                        builtin_sub_cost_usd=win_bsub_cost,
+                        untracked_cost_usd=win_untracked_cost,
                         total_tokens=total_w_tokens,
                         clean_intervals=clean_cnt,
                         confounded_intervals=conf_cnt,
                         unpriced_intervals=unpriced_cnt,
                         window_usd_per_pct=win_usd_per_pct,
+                        window_non_cache_usd_per_pct=win_nc_per_pct,
                     )
                 )
 
@@ -1199,6 +2062,307 @@ def _detect_anomalies(
     return tuple(sorted(anomalies, key=lambda a: a.ts))
 
 
+def _load_agent_spend_tables(
+    db_path: Path,
+    email_filter: str | None,
+    model_filter: str | None,
+    since_ts: float | None,
+) -> dict[tuple[str, str], tuple[tuple[AgentSpendRow, ...], tuple[AgentSpendRow, ...]]]:
+    if not db_path.is_file():
+        return {}
+    conn: sqlite3.Connection = _connect_db(db_path)
+    try:
+        steps: list[_MergedStep] = _load_merged_gemini_steps(
+            conn, email_filter, since_ts
+        )
+    finally:
+        conn.close()
+
+    mf_lower: str | None = (
+        model_filter.strip().lower() if model_filter is not None else None
+    )
+    by_acct: dict[tuple[str, str], list[_MergedStep]] = {}
+    for s in steps:
+        if mf_lower is not None:
+            pricing: ModelPricing | None = lookup_gemini_pricing(s.model_name)
+            canon: str = pricing.canonical_name if pricing is not None else s.model_name
+            if mf_lower not in canon.lower() and mf_lower not in s.model_name.lower():
+                continue
+        by_acct.setdefault((s.email, s.plan_tier), []).append(s)
+
+    def _aggregate(
+        acct_steps: Sequence[_MergedStep],
+        key_fn: Callable[[_MergedStep], tuple[str, str]],
+    ) -> tuple[AgentSpendRow, ...]:
+        acc: dict[tuple[str, str], list[float | int]] = {}
+        for s in acct_steps:
+            parts: tuple[float, float, float] | None = compute_step_cost_breakdown(
+                s.model_name, s.input_tokens, s.cache_read_tokens, s.output_tokens
+            )
+            in_u: float = parts[0] if parts is not None else 0.0
+            cr_u: float = parts[1] if parts is not None else 0.0
+            out_u: float = parts[2] if parts is not None else 0.0
+            k: tuple[str, str] = key_fn(s)
+            slot: list[float | int] | None = acc.get(k)
+            if slot is None:
+                acc[k] = [
+                    1,
+                    s.input_tokens,
+                    s.cache_read_tokens,
+                    s.output_tokens,
+                    in_u,
+                    cr_u,
+                    out_u,
+                ]
+            else:
+                slot[0] = int(slot[0]) + 1
+                slot[1] = int(slot[1]) + s.input_tokens
+                slot[2] = int(slot[2]) + s.cache_read_tokens
+                slot[3] = int(slot[3]) + s.output_tokens
+                slot[4] = float(slot[4]) + in_u
+                slot[5] = float(slot[5]) + cr_u
+                slot[6] = float(slot[6]) + out_u
+        rows: list[AgentSpendRow] = [
+            AgentSpendRow(
+                label=label,
+                agent_kind=kind,
+                step_count=int(vals[0]),
+                input_tokens=int(vals[1]),
+                cache_read_tokens=int(vals[2]),
+                output_tokens=int(vals[3]),
+                input_cost_usd=float(vals[4]),
+                cache_cost_usd=float(vals[5]),
+                output_cost_usd=float(vals[6]),
+                total_cost_usd=float(vals[4]) + float(vals[5]) + float(vals[6]),
+            )
+            for (label, kind), vals in sorted(
+                acc.items(),
+                key=lambda item: (
+                    -(float(item[1][4]) + float(item[1][5]) + float(item[1][6])),
+                    item[0][0],
+                ),
+            )
+        ]
+        return tuple(rows)
+
+    kind_labels: dict[str, str] = {
+        "main": "main",
+        "custom_sub": "custom_sub (.agents)",
+        "builtin_sub": "builtin_sub",
+        "untracked_main": "untracked_main",
+    }
+
+    result: dict[
+        tuple[str, str], tuple[tuple[AgentSpendRow, ...], tuple[AgentSpendRow, ...]]
+    ] = {}
+    for acct, acct_steps in by_acct.items():
+        by_kind: tuple[AgentSpendRow, ...] = _aggregate(
+            acct_steps, lambda s: (kind_labels.get(s.agent_kind, s.agent_kind), s.agent_kind)
+        )
+        sub_only: list[_MergedStep] = [
+            s for s in acct_steps if s.agent_kind in ("custom_sub", "builtin_sub")
+        ]
+        by_type: tuple[AgentSpendRow, ...] = (
+            _aggregate(sub_only, lambda s: (s.agent_type, s.agent_kind))
+            if sub_only
+            else ()
+        )
+        result[acct] = (by_kind, by_type)
+    return result
+
+
+def _compute_subagent_multiplier(
+    bucket_ivs: Sequence[QuotaInterval],
+) -> SubagentMultiplierSummary | None:
+    valid_ivs: list[QuotaInterval] = [
+        iv
+        for iv in bucket_ivs
+        if iv.cost_usd is not None
+        and iv.non_cache_cost_usd is not None
+        and "zero_observed_usage" not in iv.confounders
+        and "unpriced_model" not in iv.confounders
+    ]
+    total_csub_seen: float = sum(iv.custom_sub_cost_usd for iv in valid_ivs)
+    if total_csub_seen <= 0.0:
+        return None
+
+    by_win: dict[str, list[QuotaInterval]] = {}
+    for iv in valid_ivs:
+        by_win.setdefault(iv.window_reset_time, []).append(iv)
+
+    windows_used: int = 0
+    base_iv_cnt: int = 0
+    csub_iv_cnt: int = 0
+    base_delta_tot: float = 0.0
+    base_usd_tot: float = 0.0
+    base_nc_tot: float = 0.0
+    csub_phase_delta_tot: float = 0.0
+    csub_usd_tot: float = 0.0
+    csub_nc_tot: float = 0.0
+    other_usd_tot: float = 0.0
+    other_nc_tot: float = 0.0
+    exp_1x_tot: float = 0.0
+    exp_4x_tot: float = 0.0
+    eff_csub_usd_tot: float = 0.0
+    eff_csub_nc_tot: float = 0.0
+    all_base_rates: list[float] = []
+    all_base_nc_rates: list[float] = []
+
+    for w_ivs in by_win.values():
+        non_csub_all: list[QuotaInterval] = [
+            iv
+            for iv in w_ivs
+            if iv.custom_sub_cost_usd <= 0.0
+            and iv.cost_usd is not None
+            and iv.cost_usd > 0.0
+            and iv.usd_per_pct is not None
+            and iv.usd_per_pct > 0.0
+        ]
+        # Prefer pure CLEAN intervals for the window baseline so concurrent/external noise cannot drag $/1% down.
+        non_csub_clean: list[QuotaInterval] = [iv for iv in non_csub_all if iv.is_clean]
+        b_ivs: list[QuotaInterval] = non_csub_clean if non_csub_clean else non_csub_all
+        c_ivs: list[QuotaInterval] = [
+            iv for iv in w_ivs if iv.custom_sub_cost_usd > 0.0 and iv.cost_usd is not None
+        ]
+        if not b_ivs or not c_ivs:
+            continue
+
+        w_b_delta: float = sum(iv.delta_pct for iv in b_ivs)
+        w_b_usd: float = sum(iv.cost_usd for iv in b_ivs if iv.cost_usd is not None)
+        w_b_nc: float = sum(
+            iv.non_cache_cost_usd for iv in b_ivs if iv.non_cache_cost_usd is not None
+        )
+        b_rates: list[float] = sorted(
+            iv.usd_per_pct for iv in b_ivs if iv.usd_per_pct is not None
+        )
+        b_nc_rates: list[float] = sorted(
+            iv.non_cache_usd_per_pct
+            for iv in b_ivs
+            if iv.non_cache_usd_per_pct is not None
+        )
+        if not b_rates or w_b_delta <= FRACTION_EPSILON or w_b_usd <= 0.0:
+            continue
+
+        r_w: float = _percentile(b_rates, 0.50)
+        r_nc_w: float = _percentile(b_nc_rates, 0.50) if b_nc_rates else 0.0
+        if r_w <= FRACTION_EPSILON:
+            continue
+
+        w_c_delta: float = sum(iv.delta_pct for iv in c_ivs)
+        w_c_tot: float = sum(iv.cost_usd for iv in c_ivs if iv.cost_usd is not None)
+        w_c_nc_tot: float = sum(
+            iv.non_cache_cost_usd for iv in c_ivs if iv.non_cache_cost_usd is not None
+        )
+        w_csub_usd: float = sum(iv.custom_sub_cost_usd for iv in c_ivs)
+        w_csub_nc: float = sum(iv.custom_sub_non_cache_usd for iv in c_ivs)
+        w_other_usd: float = max(0.0, w_c_tot - w_csub_usd)
+        w_other_nc: float = max(0.0, w_c_nc_tot - w_csub_nc)
+
+        windows_used += 1
+        base_iv_cnt += len(b_ivs)
+        csub_iv_cnt += len(c_ivs)
+        base_delta_tot += w_b_delta
+        base_usd_tot += w_b_usd
+        base_nc_tot += w_b_nc
+        all_base_rates.extend(b_rates)
+        all_base_nc_rates.extend(b_nc_rates)
+        csub_phase_delta_tot += w_c_delta
+        csub_usd_tot += w_csub_usd
+        csub_nc_tot += w_csub_nc
+        other_usd_tot += w_other_usd
+        other_nc_tot += w_other_nc
+        exp_1x_tot += (w_other_usd + w_csub_usd) / r_w
+        exp_4x_tot += (w_other_usd + 4.0 * w_csub_usd) / r_w
+        eff_csub_usd_tot += w_c_delta * r_w - w_other_usd
+        eff_csub_nc_tot += w_c_delta * r_nc_w - w_other_nc
+
+    if windows_used == 0:
+        all_c: list[QuotaInterval] = [
+            iv for iv in valid_ivs if iv.custom_sub_cost_usd > 0.0
+        ]
+        all_c_tot: float = sum(iv.cost_usd for iv in all_c if iv.cost_usd is not None)
+        all_c_nc_tot: float = sum(
+            iv.non_cache_cost_usd for iv in all_c if iv.non_cache_cost_usd is not None
+        )
+        all_csub_nc: float = sum(iv.custom_sub_non_cache_usd for iv in all_c)
+        return SubagentMultiplierSummary(
+            windows_used=0,
+            baseline_intervals=0,
+            custom_sub_intervals=len(all_c),
+            baseline_delta_pct=0.0,
+            baseline_total_usd=0.0,
+            baseline_non_cache_usd=0.0,
+            custom_phase_delta_pct=sum(iv.delta_pct for iv in all_c),
+            custom_sub_usd=total_csub_seen,
+            custom_sub_non_cache_usd=all_csub_nc,
+            other_usd_in_custom_phases=max(0.0, all_c_tot - total_csub_seen),
+            other_non_cache_usd_in_custom_phases=max(0.0, all_c_nc_tot - all_csub_nc),
+            baseline_usd_per_pct=None,
+            baseline_non_cache_usd_per_pct=None,
+            expected_delta_1x=None,
+            expected_delta_4x=None,
+            implied_k_total=None,
+            implied_k_non_cache=None,
+            verdict="insufficient paired baseline in same window",
+        )
+
+    base_r: float | None = (
+        _percentile(sorted(all_base_rates), 0.50) if all_base_rates else None
+    )
+    base_r_nc: float | None = (
+        _percentile(sorted(all_base_nc_rates), 0.50) if all_base_nc_rates else None
+    )
+    k_tot: float | None = (
+        (eff_csub_usd_tot / csub_usd_tot) if csub_usd_tot > FRACTION_EPSILON else None
+    )
+    k_nc: float | None = (
+        (eff_csub_nc_tot / csub_nc_tot) if csub_nc_tot > FRACTION_EPSILON else None
+    )
+
+    if (
+        k_tot is None
+        or csub_usd_tot < 0.50
+        or base_usd_tot < 0.50
+        or csub_phase_delta_tot < 0.10
+    ):
+        verdict: str = "insufficient sample volume (need >=$0.50 custom_sub & baseline)"
+    elif k_tot >= 2.5:
+        verdict = "ELEVATED (~4x multiplier suspected)"
+    elif k_tot >= 1.6:
+        verdict = "MODERATELY ELEVATED (monitor)"
+    else:
+        verdict = "NORMAL (~1x, no 4x penalty detected)"
+
+    return SubagentMultiplierSummary(
+        windows_used=windows_used,
+        baseline_intervals=base_iv_cnt,
+        custom_sub_intervals=csub_iv_cnt,
+        baseline_delta_pct=base_delta_tot,
+        baseline_total_usd=base_usd_tot,
+        baseline_non_cache_usd=base_nc_tot,
+        custom_phase_delta_pct=csub_phase_delta_tot,
+        custom_sub_usd=csub_usd_tot,
+        custom_sub_non_cache_usd=csub_nc_tot,
+        other_usd_in_custom_phases=other_usd_tot,
+        other_non_cache_usd_in_custom_phases=other_nc_tot,
+        baseline_usd_per_pct=base_r,
+        baseline_non_cache_usd_per_pct=base_r_nc,
+        expected_delta_1x=exp_1x_tot,
+        expected_delta_4x=exp_4x_tot,
+        implied_k_total=k_tot,
+        implied_k_non_cache=k_nc,
+        verdict=verdict,
+    )
+
+
+def _custom_sub_share_bucket(share: float) -> str:
+    if share <= 0.0:
+        return "0% (no custom sub)"
+    if share < 0.40:
+        return "1-40% custom sub"
+    return ">=40% custom sub"
+
+
 def build_reports(
     db_path: Path = DEFAULT_DB_PATH,
     email_filter: str | None = None,
@@ -1211,6 +2375,12 @@ def build_reports(
         db_path=db_path,
         email_filter=email_filter,
         buckets=buckets,
+        since_ts=since_ts,
+    )
+    agent_spend_map = _load_agent_spend_tables(
+        db_path=db_path,
+        email_filter=email_filter,
+        model_filter=model_filter,
         since_ts=since_ts,
     )
     if model_filter is not None:
@@ -1268,12 +2438,26 @@ def build_reports(
             "Quota Remaining Zone": _build_factor_rows(
                 analyzed_priced, lambda iv: iv.quota_zone
             ),
+            "Custom Subagent Share": _build_factor_rows(
+                [
+                    iv
+                    for iv in bucket_ivs
+                    if iv.usd_per_pct is not None
+                    and "zero_observed_usage" not in iv.confounders
+                    and "unpriced_model" not in iv.confounders
+                ],
+                lambda iv: _custom_sub_share_bucket(iv.custom_sub_share),
+            ),
         }
 
         anomalies: tuple[AnomalyRecord, ...] = _detect_anomalies(
             bucket_ivs, analyzed_priced, usd_stats
         )
         quant: QuantizationSummary = _compute_quantization(bucket_ivs)
+        acct_spend, acct_type_spend = agent_spend_map.get((email, plan_tier), ((), ()))
+        sub_mult: SubagentMultiplierSummary | None = _compute_subagent_multiplier(
+            bucket_ivs
+        )
 
         reports.append(
             BucketReport(
@@ -1289,6 +2473,9 @@ def build_reports(
                 tokens_per_pct_stats=tok_stats,
                 factor_breakdowns=breakdowns,
                 windows=tuple(windows_map.get((email, plan_tier, bucket), [])),
+                agent_spend=acct_spend,
+                agent_type_spend=acct_type_spend,
+                subagent_multiplier=sub_mult,
                 anomalies=anomalies,
                 quantization=quant,
             )
@@ -1391,23 +2578,133 @@ def render_text_report(
                 lines.append("    " + tl)
 
         if rep.windows:
-            lines.append("\n  Window Reconciliation (all observed CLI spend vs total quota drop):")
+            has_untracked: bool = any(
+                w.untracked_cost_usd > 0.0 for w in rep.windows[-10:]
+            )
+            lines.append(
+                "\n  Window Reconciliation (parallel-safe: main + synced subagents vs total quota drop):"
+            )
             w_rows: list[list[str]] = [
                 [
                     w.window_reset_time,
                     f"{w.start_fraction * 100:.2f}%->{w.end_fraction * 100:.2f}%",
                     f"{w.total_delta_pct:.3f}%",
-                    f"${w.total_cost_usd:.4f}",
-                    f"${w.window_usd_per_pct:.4f}" if w.window_usd_per_pct is not None else "n/a",
-                    f"{w.clean_intervals}/{w.confounded_intervals}",
+                    f"${w.total_cost_usd:.2f} (${w.input_cost_usd:.2f}/${w.cache_cost_usd:.2f}/${w.output_cost_usd:.2f})",
+                    (
+                        f"${w.main_cost_usd:.2f}/${w.custom_sub_cost_usd:.2f}/${w.builtin_sub_cost_usd:.2f}/${w.untracked_cost_usd:.2f}"
+                        if has_untracked
+                        else f"${w.main_cost_usd:.2f}/${w.custom_sub_cost_usd:.2f}/${w.builtin_sub_cost_usd:.2f}"
+                    ),
+                    f"${w.window_usd_per_pct:.3f}" if w.window_usd_per_pct is not None else "n/a",
+                    f"${w.window_non_cache_usd_per_pct:.3f}"
+                    if w.window_non_cache_usd_per_pct is not None
+                    else "n/a",
                 ]
                 for w in rep.windows[-10:]
             ]
             for tl in _fmt_table(
-                ["Window Reset", "Quota", "Σ Δ%", "Σ CLI USD", "Win $/1%", "Clean/Conf"],
+                [
+                    "Window Reset",
+                    "Quota",
+                    "Σ Δ%",
+                    "Σ USD (In/Cache/Out)",
+                    "Main/CSub/BSub/Oth" if has_untracked else "Main/CSub/BSub",
+                    "Win $/1%",
+                    "(In+Out)/1%",
+                ],
                 w_rows,
             ):
                 lines.append("    " + tl)
+
+        if rep.agent_spend:
+            tot_agent_usd: float = sum(r.total_cost_usd for r in rep.agent_spend)
+            lines.append("\n  Spend by Agent Source (separated In / Cache / Out):")
+            a_rows: list[list[str]] = [
+                [
+                    r.label,
+                    str(r.step_count),
+                    f"{r.input_tokens:,} (${r.input_cost_usd:.3f})",
+                    f"{r.cache_read_tokens:,} (${r.cache_cost_usd:.3f})",
+                    f"{r.output_tokens:,} (${r.output_cost_usd:.3f})",
+                    f"${r.total_cost_usd:.3f}",
+                    f"{(r.total_cost_usd / tot_agent_usd * 100.0):.1f}%"
+                    if tot_agent_usd > 0.0
+                    else "0.0%",
+                ]
+                for r in rep.agent_spend
+            ]
+            for tl in _fmt_table(
+                ["Source", "Steps", "Input (tok / $)", "Cache (tok / $)", "Output (tok / $)", "Σ USD", "Share"],
+                a_rows,
+            ):
+                lines.append("    " + tl)
+
+        if rep.agent_type_spend:
+            lines.append("\n  Subagent Breakdown by TypeName:")
+            st_rows: list[list[str]] = [
+                [
+                    r.label,
+                    r.agent_kind,
+                    str(r.step_count),
+                    f"${r.input_cost_usd:.3f}",
+                    f"${r.cache_cost_usd:.3f}",
+                    f"${r.output_cost_usd:.3f}",
+                    f"${r.total_cost_usd:.3f}",
+                ]
+                for r in rep.agent_type_spend
+            ]
+            for tl in _fmt_table(
+                ["TypeName", "Kind", "Steps", "In $", "Cache $", "Out $", "Σ USD"],
+                st_rows,
+            ):
+                lines.append("    " + tl)
+
+        if rep.subagent_multiplier is not None:
+            sm: SubagentMultiplierSummary = rep.subagent_multiplier
+            lines.append("\n  Custom Subagent Multiplier Check (same-window paired, parallel-safe):")
+            lines.append(f"    Verdict: {sm.verdict}")
+            if sm.windows_used > 0 and sm.baseline_usd_per_pct is not None:
+                k_tot_s: str = (
+                    f"{sm.implied_k_total:.2f}x"
+                    if sm.implied_k_total is not None
+                    else "n/a"
+                )
+                k_nc_s: str = (
+                    f"{sm.implied_k_non_cache:.2f}x"
+                    if sm.implied_k_non_cache is not None
+                    else "n/a"
+                )
+                exp1_s: str = (
+                    f"{sm.expected_delta_1x:.3f}%"
+                    if sm.expected_delta_1x is not None
+                    else "n/a"
+                )
+                exp4_s: str = (
+                    f"{sm.expected_delta_4x:.3f}%"
+                    if sm.expected_delta_4x is not None
+                    else "n/a"
+                )
+                base_nc_s: str = (
+                    f"${sm.baseline_non_cache_usd_per_pct:.3f}/1%"
+                    if sm.baseline_non_cache_usd_per_pct is not None
+                    else "n/a"
+                )
+                lines.append(
+                    f"    Paired windows={sm.windows_used} | median baseline (no custom sub, n={sm.baseline_intervals}): "
+                    f"${sm.baseline_usd_per_pct:.3f}/1% (in+out={base_nc_s})"
+                )
+                lines.append(
+                    f"    Custom-sub phases: custom_sub=${sm.custom_sub_usd:.2f} + other=${sm.other_usd_in_custom_phases:.2f} | "
+                    f"actual Δ={sm.custom_phase_delta_pct:.3f}% vs expected(1x={exp1_s}, 4x={exp4_s})"
+                )
+                lines.append(
+                    f"    Implied custom_sub multiplier: k(total USD)={k_tot_s} | k(in+out USD)={k_nc_s}"
+                )
+            else:
+                lines.append(
+                    f"    Observed custom_sub=${sm.custom_sub_usd:.2f} across {sm.custom_sub_intervals} intervals, "
+                    "but no paired non-custom baseline intervals in the same reset window yet."
+                )
 
         if rep.anomalies:
             lines.append(f"\n  Anomalies ({len(rep.anomalies)}):")
@@ -1455,7 +2752,17 @@ def export_intervals(
             "output_tokens",
             "total_tokens",
             "cost_usd",
+            "input_cost_usd",
+            "cache_cost_usd",
+            "output_cost_usd",
+            "non_cache_cost_usd",
             "usd_per_pct",
+            "non_cache_usd_per_pct",
+            "main_cost_usd",
+            "custom_sub_cost_usd",
+            "builtin_sub_cost_usd",
+            "untracked_cost_usd",
+            "custom_sub_share",
             "tokens_per_pct",
             "cache_ratio",
             "output_ratio",
@@ -1488,9 +2795,39 @@ def export_intervals(
                     "output_tokens": iv.output_tokens,
                     "total_tokens": iv.total_tokens,
                     "cost_usd": f"{iv.cost_usd:.6f}" if iv.cost_usd is not None else "",
+                    "input_cost_usd": (
+                        f"{iv.input_cost_usd:.6f}"
+                        if iv.input_cost_usd is not None
+                        else ""
+                    ),
+                    "cache_cost_usd": (
+                        f"{iv.cache_cost_usd:.6f}"
+                        if iv.cache_cost_usd is not None
+                        else ""
+                    ),
+                    "output_cost_usd": (
+                        f"{iv.output_cost_usd:.6f}"
+                        if iv.output_cost_usd is not None
+                        else ""
+                    ),
+                    "non_cache_cost_usd": (
+                        f"{iv.non_cache_cost_usd:.6f}"
+                        if iv.non_cache_cost_usd is not None
+                        else ""
+                    ),
                     "usd_per_pct": (
                         f"{iv.usd_per_pct:.6f}" if iv.usd_per_pct is not None else ""
                     ),
+                    "non_cache_usd_per_pct": (
+                        f"{iv.non_cache_usd_per_pct:.6f}"
+                        if iv.non_cache_usd_per_pct is not None
+                        else ""
+                    ),
+                    "main_cost_usd": f"{iv.main_cost_usd:.6f}",
+                    "custom_sub_cost_usd": f"{iv.custom_sub_cost_usd:.6f}",
+                    "builtin_sub_cost_usd": f"{iv.builtin_sub_cost_usd:.6f}",
+                    "untracked_cost_usd": f"{iv.untracked_cost_usd:.6f}",
+                    "custom_sub_share": f"{iv.custom_sub_share:.4f}",
                     "tokens_per_pct": f"{iv.tokens_per_pct:.2f}",
                     "cache_ratio": f"{iv.cache_ratio:.4f}",
                     "output_ratio": f"{iv.output_ratio:.4f}",
@@ -1556,14 +2893,30 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="report",
-        choices=("report", "ingest", "clear"),
-        help="Subcommand: report (default), ingest (stdin JSON), or clear (delete trace DB).",
+        choices=("report", "sync", "ingest", "clear"),
+        help="Subcommand: report (default), sync (import subagent transcripts), ingest (stdin JSON), or clear (delete trace DB).",
     )
     parser.add_argument(
         "--db",
         type=Path,
         default=DEFAULT_DB_PATH,
         help=f"SQLite trace database path (default: {DEFAULT_DB_PATH}).",
+    )
+    parser.add_argument(
+        "--brain-dir",
+        type=Path,
+        default=DEFAULT_BRAIN_DIR,
+        help=f"Antigravity CLI brain directory for subagent transcript sync (default: {DEFAULT_BRAIN_DIR}).",
+    )
+    parser.add_argument(
+        "--no-sync",
+        action="store_true",
+        help="Skip automatic subagent transcript sync before building the report.",
+    )
+    parser.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="Single-account machines only: also import brain transcripts not seen on statusline.",
     )
     parser.add_argument(
         "--window",
@@ -1610,6 +2963,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         clear_trace_data(args.db)
         print(f"Cleared quota trace database at {args.db}")
         return 0
+
+    if args.command == "sync":
+        summary: SyncSummary = sync_transcripts(
+            db_path=args.db,
+            brain_dir=args.brain_dir,
+            include_untracked=args.include_untracked,
+        )
+        print(
+            f"Synced transcripts: parents_scanned={summary.scanned_parents}, "
+            f"new_subagents={summary.discovered_subagents}, "
+            f"convs_updated={summary.synced_conversations}, "
+            f"steps_upserted={summary.synced_steps}"
+        )
+        if summary.skipped_untracked_multi_account:
+            print(
+                "Note: skipped --include-untracked because DB contains multiple accounts "
+                "(transcripts do not carry email)."
+            )
+        return 0
+
+    if not args.no_sync:
+        sync_transcripts(
+            db_path=args.db,
+            brain_dir=args.brain_dir,
+            include_untracked=args.include_untracked,
+        )
 
     since_ts: float | None = (
         parse_since_arg(args.since) if args.since is not None else None
