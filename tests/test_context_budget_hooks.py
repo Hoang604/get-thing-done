@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 import sys
 
 SCRIPT_DIR: Path = Path(__file__).resolve().parent.parent / ".gemini" / "config" / "scripts"
@@ -1857,6 +1858,366 @@ class TestContextBudgetHooks(unittest.TestCase):
                 guard_spec=sec_spec,
             ),
         )
+
+    def test_post_compaction_before_planner_response_does_not_fire_budget_guard_or_corrupt_manual_threshold(
+        self,
+    ) -> None:
+        self._append_planner_step(107_504, 400_000, output_tokens=500)
+        initial_warn = evaluate_budget_guard(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        initial_steps = initial_warn.get("injectSteps")
+        assert isinstance(initial_steps, list)
+        self.assertEqual(len(initial_steps), 1)
+
+        self._append_step(
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "/compact"}
+        )
+        self._append_step(
+            {
+                "type": "CHECKPOINT",
+                "source": "SYSTEM",
+                "content": "<CONTEXT_SUMMARY>compacted</CONTEXT_SUMMARY>",
+            }
+        )
+        self._append_step(
+            {
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "/plan-increment",
+            }
+        )
+
+        post_compact_pre = evaluate_budget_guard(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+            last_user_input="/plan-increment",
+        )
+        self.assertEqual(post_compact_pre, {"injectSteps": []})
+
+        state_mid = load_conversation_state(self.state_dir, self.conv_id)
+        self.assertEqual(state_mid.last_tokens, 0)
+        self.assertEqual(state_mid.effective_tokens, 0)
+        self.assertFalse(state_mid.warned_in_cycle)
+        self.assertEqual(state_mid.pre_compaction_tokens, 507_504)
+        self.assertTrue(state_mid.pending_manual_compact)
+        self.assertEqual(state_mid.compaction_count, 1)
+
+        sample_file: Path = self.temp_dir / "sample.py"
+        sample_file.write_text("\n".join("x" * 54 for _ in range(200)) + "\n", encoding="utf-8")
+        tool_res = evaluate_tool_budget_guard(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            tool_call={"name": "read_file", "args": {"Path": str(sample_file)}},
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(tool_res, {"decision": "allow"})
+
+        self._append_planner_step(31_300, 0, output_tokens=200)
+        state_after, entry_after = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(entry_after.last_auto_compact_tokens, 0)
+        self.assertEqual(entry_after.compact_threshold, DEFAULT_COMPACT_THRESHOLD)
+        self.assertEqual(state_after.last_tokens, 31_300)
+        self.assertEqual(state_after.pre_compaction_tokens, 0)
+        self.assertFalse(state_after.pending_manual_compact)
+        self.assertEqual(state_after.compaction_count, 1)
+
+    def test_auto_compaction_checkpoint_split_sync_skips_warning_and_still_learns_threshold(
+        self,
+    ) -> None:
+        self._append_planner_step(70_000, 400_000, output_tokens=200)
+        warn_res = evaluate_budget_guard(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        warn_steps = warn_res.get("injectSteps")
+        assert isinstance(warn_steps, list)
+        self.assertEqual(len(warn_steps), 1)
+
+        self._append_step(
+            {
+                "type": "CHECKPOINT",
+                "source": "SYSTEM",
+                "content": "<CONTEXT_SUMMARY>auto compacted</CONTEXT_SUMMARY>",
+            }
+        )
+        self.assertEqual(
+            evaluate_budget_guard(
+                conv_id=self.conv_id,
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(self.transcript_file),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            ),
+            {"injectSteps": []},
+        )
+        mid_state = load_conversation_state(self.state_dir, self.conv_id)
+        self.assertEqual(mid_state.effective_tokens, 0)
+        self.assertEqual(mid_state.pre_compaction_tokens, 470_000)
+        self.assertFalse(mid_state.pending_manual_compact)
+
+        self._append_planner_step(31_000, 0, output_tokens=150)
+        state_after, entry_after = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(entry_after.last_auto_compact_tokens, 470_000)
+        self.assertEqual(entry_after.compact_threshold, 470_000)
+        self.assertEqual(state_after.last_tokens, 31_000)
+        self.assertEqual(state_after.pre_compaction_tokens, 0)
+        self.assertEqual(state_after.compaction_count, 1)
+
+    def test_legacy_post_compaction_state_file_excludes_stale_last_tokens_from_effective_tokens(
+        self,
+    ) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        legacy_payload: dict[str, object] = {
+            "conversation_id": self.conv_id,
+            "model_id": "Gemini 4 Argon (High)",
+            "last_turn": 10,
+            "last_tokens": 507_504,
+            "warned_in_cycle": False,
+            "warned_at_tokens": 0,
+            "blocked_at_planner_turn": 0,
+            "pending_turn_tokens": 0,
+            "post_resumed_at_planner_turn": 0,
+            "stop_resumed_at_planner_turn": 0,
+            "post_planner_tokens": 0,
+            "effective_tokens": 507_504,
+            "has_premature_summary": False,
+            "compaction_count": 1,
+            "last_compaction_turn": 12,
+            "last_scanned_line": 12,
+        }
+        (self.state_dir / f"{self.conv_id}.json").write_text(
+            json.dumps(legacy_payload), encoding="utf-8"
+        )
+        loaded = load_conversation_state(self.state_dir, self.conv_id)
+        self.assertEqual(loaded.effective_tokens, 0)
+        self.assertEqual(
+            evaluate_budget_guard(
+                conv_id=self.conv_id,
+                fallback_model_name="Gemini 4 Argon (High)",
+                transcript_path=str(self.transcript_file),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            ),
+            {"injectSteps": []},
+        )
+
+    def test_auto_compact_override_formats_percentage_window_and_invalid_fallback(
+        self,
+    ) -> None:
+        self._append_planner_step(50_000, 0, output_tokens=100)
+        statusline_dir: Path = self.temp_dir / "statusline"
+
+        cases: list[tuple[str, int]] = [
+            ("350000", 350_000),
+            ("350K", 350_000),
+            ("0.8m", 800_000),
+            ("50%", 524_288),
+        ]
+        for raw_val, expected in cases:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE": raw_val,
+                    "AGY_STATUSLINE_DIR": str(statusline_dir),
+                },
+                clear=False,
+            ):
+                _, entry = sync_conversation_and_thresholds(
+                    conv_id=self.conv_id,
+                    fallback_model_name="Gemini 4 Neon (High)",
+                    transcript_path=str(self.transcript_file),
+                    state_dir=self.state_dir,
+                    thresholds_file=self.thresholds_file,
+                )
+                self.assertEqual(entry.compact_threshold, expected, msg=raw_val)
+
+        conv_status_dir: Path = statusline_dir / self.conv_id
+        conv_status_dir.mkdir(parents=True, exist_ok=True)
+        (conv_status_dir / "latest.json").write_text(
+            json.dumps({"context_window": {"context_window_size": 200_000}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AGY_CLI_AUTO_COMPACT_OVERRIDE": "50%",
+                "AGY_STATUSLINE_DIR": str(statusline_dir),
+            },
+            clear=False,
+        ):
+            _, entry_pct = sync_conversation_and_thresholds(
+                conv_id=self.conv_id,
+                fallback_model_name="Claude Sonnet 4.6",
+                transcript_path=str(self.transcript_file),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
+            self.assertEqual(entry_pct.compact_threshold, 100_000)
+
+        for invalid_val in ("", "0", "-50K", "101%", "400.5", "garbage"):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE": invalid_val,
+                    "AGY_STATUSLINE_DIR": str(statusline_dir),
+                },
+                clear=False,
+            ):
+                _, entry_fb = sync_conversation_and_thresholds(
+                    conv_id=self.conv_id,
+                    fallback_model_name="Gemini 4 Neon (High)",
+                    transcript_path=str(self.transcript_file),
+                    state_dir=self.state_dir,
+                    thresholds_file=self.thresholds_file,
+                )
+                self.assertEqual(
+                    entry_fb.compact_threshold,
+                    DEFAULT_COMPACT_THRESHOLD,
+                    msg=invalid_val,
+                )
+
+    def test_auto_compact_override_drives_budget_guards_without_polluting_thresholds_db(
+        self,
+    ) -> None:
+        # 1. Lower override (350K): 95% = 332,500 -> warns at 335,200; 97.5% = 341,250 -> denies read_file
+        self._append_planner_step(335_000, 0, output_tokens=200)
+        with mock.patch.dict(
+            os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "350K"}, clear=False
+        ):
+            warn_res = evaluate_budget_guard(
+                conv_id="conv-override-350k-warn",
+                fallback_model_name="Gemini 4 Neon (High)",
+                transcript_path=str(self.transcript_file),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
+        warn_steps = warn_res.get("injectSteps")
+        assert isinstance(warn_steps, list)
+        self.assertEqual(len(warn_steps), 1)
+        self.assertEqual(
+            warn_steps[0]["systemMessage"]["systemMessage"],
+            build_warning_message(335_200, 350_000, guard_spec=DEFAULT_GUARD_SPEC),
+        )
+
+        block_transcript: Path = self.temp_dir / "override_block.jsonl"
+        block_transcript.write_text(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "input_tokens": 340_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 100,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        big_file: Path = self.temp_dir / "override_chunk.py"
+        big_file.write_text(
+            "\n".join("x" * 54 for _ in range(200)) + "\n", encoding="utf-8"
+        )
+        with mock.patch.dict(
+            os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "350K"}, clear=False
+        ):
+            deny_res = evaluate_tool_budget_guard(
+                conv_id="conv-override-350k-block",
+                fallback_model_name="Gemini 4 Neon (High)",
+                transcript_path=str(block_transcript),
+                tool_call={"name": "read_file", "args": {"Path": str(big_file)}},
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
+        self.assertEqual(deny_res.get("decision"), "deny")
+
+        # 2. Higher override (800K): 500k does not warn, and auto-compact drop does not pollute thresholds DB
+        high_transcript: Path = self.temp_dir / "override_high.jsonl"
+        with open(high_transcript, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "input_tokens": 500_000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 200,
+                    }
+                )
+                + "\n"
+            )
+        with mock.patch.dict(
+            os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "800K"}, clear=False
+        ):
+            self.assertEqual(
+                evaluate_budget_guard(
+                    conv_id="conv-override-800k",
+                    fallback_model_name="Gemini 4 Neon (High)",
+                    transcript_path=str(high_transcript),
+                    state_dir=self.state_dir,
+                    thresholds_file=self.thresholds_file,
+                ),
+                {"injectSteps": []},
+            )
+            with open(high_transcript, "a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "input_tokens": 600_000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 200,
+                        }
+                    )
+                    + "\n"
+                )
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "source": "MODEL",
+                            "input_tokens": 35_000,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 200,
+                        }
+                    )
+                    + "\n"
+                )
+            state_after, entry_after = sync_conversation_and_thresholds(
+                conv_id="conv-override-800k",
+                fallback_model_name="Gemini 4 Neon (High)",
+                transcript_path=str(high_transcript),
+                state_dir=self.state_dir,
+                thresholds_file=self.thresholds_file,
+            )
+        self.assertEqual(entry_after.compact_threshold, 800_000)
+        self.assertEqual(state_after.compaction_count, 1)
+        self.assertEqual(load_thresholds_db(self.thresholds_file), {})
 
 
 if __name__ == "__main__":

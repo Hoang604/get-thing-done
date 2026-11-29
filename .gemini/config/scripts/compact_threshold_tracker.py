@@ -21,6 +21,13 @@ CHARS_PER_TOKEN: float = 3.0
 MAX_READ_FILE_LINES: int = 800
 MAX_READ_FILE_BYTES: int = 46_080
 GUARDED_COMMAND_RE: re.Pattern[str] = re.compile(r"\b(?:rg|grep|cat)\b")
+_AUTO_COMPACT_OVERRIDE_ENV: str = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+_STATUSLINE_DIR_ENV: str = "AGY_STATUSLINE_DIR"
+_DEFAULT_STATUSLINE_DIR: Path = Path("/tmp/agy_statusline")
+_DEFAULT_MODEL_CONTEXT_WINDOW: int = 1_048_576
+_OVERRIDE_VALUE_RE: re.Pattern[str] = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(k|m|%)?\s*$", re.IGNORECASE
+)
 
 DEFAULT_STATE_DIR: Path = Path(
     os.environ.get("AGY_COMPACT_STATE_DIR", "/tmp/agy_compact_state")
@@ -58,13 +65,21 @@ class ConversationTokenState:
     compaction_count: int = 0
     last_compaction_turn: int = 0
     last_scanned_line: int = 0
+    pre_compaction_tokens: int = 0
+    pending_manual_compact: bool = False
 
     def __post_init__(self) -> None:
+        # Ignore pre-compaction last_tokens until the first post-compaction planner response arrives.
+        active_last_tokens: int = (
+            0
+            if (self.last_compaction_turn > 0 and self.last_compaction_turn > self.last_turn)
+            else self.last_tokens
+        )
         object.__setattr__(
             self,
             "effective_tokens",
             compute_effective_tokens(
-                self.last_tokens,
+                active_last_tokens,
                 self.pending_turn_tokens,
                 self.post_planner_tokens,
             ),
@@ -247,6 +262,74 @@ def is_compaction_step(step: dict[str, object]) -> bool:
     return False
 
 
+def _parse_auto_compact_override(
+    raw_value: str, context_window_size: int = _DEFAULT_MODEL_CONTEXT_WINDOW
+) -> int | None:
+    match: re.Match[str] | None = _OVERRIDE_VALUE_RE.match(raw_value)
+    if match is None:
+        return None
+    num_str: str = match.group(1)
+    unit: str = (match.group(2) or "").lower()
+    if not unit:
+        if "." in num_str:
+            return None
+        tokens: int = int(num_str)
+        return tokens if tokens > 0 else None
+
+    try:
+        num: float = float(num_str)
+    except ValueError:
+        return None
+    if num <= 0.0:
+        return None
+
+    if unit == "k":
+        tokens = int(round(num * 1_000.0))
+    elif unit == "m":
+        tokens = int(round(num * 1_000_000.0))
+    elif unit == "%":
+        if num > 100.0 or context_window_size <= 0:
+            return None
+        tokens = int(round(context_window_size * (num / 100.0)))
+    else:
+        return None
+    return tokens if tokens > 0 else None
+
+
+def _resolve_context_window_size(clean_conv_id: str) -> int:
+    statusline_dir: Path = Path(
+        os.environ.get(_STATUSLINE_DIR_ENV, str(_DEFAULT_STATUSLINE_DIR))
+    )
+    latest_file: Path = statusline_dir / clean_conv_id / "latest.json"
+    if not latest_file.is_file():
+        return _DEFAULT_MODEL_CONTEXT_WINDOW
+    try:
+        raw: object = json.loads(
+            latest_file.read_text(encoding="utf-8", errors="ignore")
+        )
+    except Exception:
+        return _DEFAULT_MODEL_CONTEXT_WINDOW
+    if not isinstance(raw, dict):
+        return _DEFAULT_MODEL_CONTEXT_WINDOW
+    ctx_obj: object = raw.get("context_window")
+    if not isinstance(ctx_obj, dict):
+        return _DEFAULT_MODEL_CONTEXT_WINDOW
+    window_size: int = parse_non_negative_int(ctx_obj.get("context_window_size"), 0)
+    return window_size if window_size > 0 else _DEFAULT_MODEL_CONTEXT_WINDOW
+
+
+def _resolve_auto_compact_override(clean_conv_id: str) -> int | None:
+    raw: str = os.environ.get(_AUTO_COMPACT_OVERRIDE_ENV, "").strip()
+    if not raw:
+        return None
+    window_size: int = (
+        _resolve_context_window_size(clean_conv_id)
+        if raw.endswith("%")
+        else _DEFAULT_MODEL_CONTEXT_WINDOW
+    )
+    return _parse_auto_compact_override(raw, window_size)
+
+
 def compute_effective_threshold(
     max_safe_tokens: int, last_auto_compact_tokens: int
 ) -> int:
@@ -366,6 +449,10 @@ def load_conversation_state(state_dir: Path, conv_id: str) -> ConversationTokenS
         compaction_count=parse_non_negative_int(raw.get("compaction_count"), 0),
         last_compaction_turn=parse_non_negative_int(raw.get("last_compaction_turn"), 0),
         last_scanned_line=parse_non_negative_int(raw.get("last_scanned_line"), 0),
+        pre_compaction_tokens=parse_non_negative_int(
+            raw.get("pre_compaction_tokens"), 0
+        ),
+        pending_manual_compact=raw.get("pending_manual_compact") is True,
     )
 
 
@@ -455,6 +542,7 @@ def sync_conversation_and_thresholds(
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
 ) -> tuple[ConversationTokenState, ModelThresholdEntry]:
     clean_conv_id: str = sanitize_id(conv_id)
+    override_threshold: int | None = _resolve_auto_compact_override(clean_conv_id)
     state: ConversationTokenState = load_conversation_state(state_dir, clean_conv_id)
     db: dict[str, ModelThresholdEntry] = load_thresholds_db(thresholds_file)
 
@@ -471,6 +559,8 @@ def sync_conversation_and_thresholds(
     stop_resumed_at_planner_turn: int = state.stop_resumed_at_planner_turn
     compaction_count: int = state.compaction_count
     last_compaction_turn: int = state.last_compaction_turn
+    pre_compaction_tokens: int = state.pre_compaction_tokens
+    pending_manual_compact: bool = state.pending_manual_compact
     start_after: int = max(state.last_turn, state.last_scanned_line, 0)
     scan_from: int = max(0, state.last_turn - 1) if state.last_turn > 0 else 0
     last_scanned_line: int = start_after
@@ -490,7 +580,6 @@ def sync_conversation_and_thresholds(
         except Exception:
             lines = []
 
-    saw_manual_compact: bool = False
     model_str: str = fallback_model_name.strip()
 
     for line_idx, raw_line in enumerate(lines, 1):
@@ -535,6 +624,9 @@ def sync_conversation_and_thresholds(
         last_scanned_line = max(last_scanned_line, line_idx)
 
         if is_compaction_step(step):
+            if prev_tokens > 0:
+                pre_compaction_tokens = prev_tokens
+                prev_tokens = 0
             warned_in_cycle = False
             warned_at_tokens = 0
             blocked_at_planner_turn = 0
@@ -553,7 +645,7 @@ def sync_conversation_and_thresholds(
                     or content_obj.strip().startswith("/compact ")
                 )
             ):
-                saw_manual_compact = True
+                pending_manual_compact = True
             continue
 
         if cur_tokens <= 0:
@@ -575,7 +667,12 @@ def sync_conversation_and_thresholds(
         compacted_before_planner: bool = (
             last_compaction_turn > 0 and last_compaction_turn > prev_turn
         )
-        token_drop: bool = is_compaction_token_drop(prev_tokens, cur_tokens)
+        baseline_tokens: int = (
+            pre_compaction_tokens
+            if (compacted_before_planner and pre_compaction_tokens > 0)
+            else prev_tokens
+        )
+        token_drop: bool = is_compaction_token_drop(baseline_tokens, cur_tokens)
 
         if token_drop or compacted_before_planner:
             warned_in_cycle = False
@@ -588,11 +685,12 @@ def sync_conversation_and_thresholds(
             last_compaction_turn = line_idx
 
             if (
-                token_drop
-                and prev_tokens >= MIN_AUTO_COMPACT_TOKENS
-                and not saw_manual_compact
+                override_threshold is None
+                and token_drop
+                and baseline_tokens >= MIN_AUTO_COMPACT_TOKENS
+                and not pending_manual_compact
             ):
-                new_last_auto: int = min(prev_tokens, MAX_COMPACT_THRESHOLD)
+                new_last_auto: int = min(baseline_tokens, MAX_COMPACT_THRESHOLD)
                 new_threshold: int = compute_effective_threshold(
                     entry.max_safe_tokens, new_last_auto
                 )
@@ -602,21 +700,25 @@ def sync_conversation_and_thresholds(
                     last_auto_compact_tokens=new_last_auto,
                 )
                 db_dirty = True
-            saw_manual_compact = False
+            pre_compaction_tokens = 0
+            pending_manual_compact = False
         else:
-            candidate_safe: int = min(
-                max(entry.max_safe_tokens, prev_tokens), MAX_COMPACT_THRESHOLD
-            )
-            if candidate_safe > entry.max_safe_tokens or cur_model not in db:
-                new_threshold = compute_effective_threshold(
-                    candidate_safe, entry.last_auto_compact_tokens
+            pre_compaction_tokens = 0
+            pending_manual_compact = False
+            if override_threshold is None:
+                candidate_safe: int = min(
+                    max(entry.max_safe_tokens, prev_tokens), MAX_COMPACT_THRESHOLD
                 )
-                db[cur_model] = ModelThresholdEntry(
-                    compact_threshold=new_threshold,
-                    max_safe_tokens=candidate_safe,
-                    last_auto_compact_tokens=entry.last_auto_compact_tokens,
-                )
-                db_dirty = True
+                if candidate_safe > entry.max_safe_tokens or cur_model not in db:
+                    new_threshold = compute_effective_threshold(
+                        candidate_safe, entry.last_auto_compact_tokens
+                    )
+                    db[cur_model] = ModelThresholdEntry(
+                        compact_threshold=new_threshold,
+                        max_safe_tokens=candidate_safe,
+                        last_auto_compact_tokens=entry.last_auto_compact_tokens,
+                    )
+                    db_dirty = True
 
         prev_tokens = cur_tokens
         prev_turn = max(prev_turn, line_idx)
@@ -629,6 +731,8 @@ def sync_conversation_and_thresholds(
             last_auto_compact_tokens=0,
         ),
     )
+    if override_threshold is not None:
+        final_entry = replace(final_entry, compact_threshold=override_threshold)
 
     if db_dirty:
         save_thresholds_db(thresholds_file, db)
@@ -659,6 +763,8 @@ def sync_conversation_and_thresholds(
         compaction_count=compaction_count,
         last_compaction_turn=last_compaction_turn,
         last_scanned_line=max(last_scanned_line, prev_turn),
+        pre_compaction_tokens=pre_compaction_tokens,
+        pending_manual_compact=pending_manual_compact,
     )
     if new_state != state or not (state_dir / f"{clean_conv_id}.json").is_file():
         save_conversation_state(state_dir, new_state)
