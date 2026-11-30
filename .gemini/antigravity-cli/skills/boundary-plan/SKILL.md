@@ -142,7 +142,7 @@ For every milestone in the graph, declare the physical blueprint across two cohe
 ## 4. In-Line Structural Anchor & Verification Gate
 
 Compile or finalize the initial plan in `<Artifact Directory>/implementation_plan.md` (`RequestFeedback: true` once `## Open Investigations` is empty and removed); for audit round `<N>`, write `<Artifact Directory>/implementation_plan_round_<N>.md` beside the prior plan (`RequestFeedback: false` during `execute`), starting at the top with a link to the prior plan and the prior-plan findings it resolves (inheriting the initial plan's `Audit Budget`). Every finalized plan begins with the users and their jobs, then the emitted canonical-knowledge rulings, then the milestone sequence, and ends with the verification matrix and subagent audit directive:
-- **Audit Budget:** `<integer (default: 2) | unlimited>` — configures the maximum audit cycles before a Hard Stop. Set to `unlimited` to cycle until a clean pass or Plan Veto, or specify an integer limit (e.g., `1`, `3`).
+- **Audit Budget:** `<integer (default: 2) | unlimited>` — configures the maximum automatic audit cycles before `execute` pauses after remediation to ask user permission for another auditor round when `unsettled` items remain. Set to `unlimited` to cycle until a clean pass or Plan Veto, or specify an integer limit (e.g., `1`, `3`).
 - **Dynamic Parameter Rule:** Permitted substitutions in the `Subagent Spawn Directive` prompt are `<plan-link>`, `<N>` (the round number: `1, 2, ...`), and `<ledger-link>` (the `implementation_ledger.md` beside the plan).
 
 ````markdown
