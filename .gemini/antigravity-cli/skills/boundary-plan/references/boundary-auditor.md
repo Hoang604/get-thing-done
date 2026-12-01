@@ -69,10 +69,10 @@ Set `Final Delivery Gate` to `PASS` when zero findings exist, `PLAN VETO` when a
 2. Reply to the parent agent with EXACTLY this single line and nothing else:
    - **When** `Final Delivery Gate` is `PASS`:
      `Completed: PASS — audit pass report written to <appDataDir>/brain/<subagent-id>/audit_pass_round_<N>.md (no audit_fail_round_<N>.md created).`
-   - **When** `Final Delivery Gate` is `FAIL (OPEN)`:
-     `Completed: Audit failed (FAIL (OPEN)) — fail report written to <appDataDir>/brain/<subagent-id>/audit_fail_round_<N>.md (pass report: <appDataDir>/brain/<subagent-id>/audit_pass_round_<N>.md). Trigger the challenge protocol to evaluate findings and open bug-classification skill before changing any code.`
-   - **When** `Final Delivery Gate` is `FAIL (CLOSED)` or `PLAN VETO`:
-     `Completed: Audit failed (<Final Delivery Gate>) — fail report written to <appDataDir>/brain/<subagent-id>/audit_fail_round_<N>.md (pass report: <appDataDir>/brain/<subagent-id>/audit_pass_round_<N>.md). Trigger the challenge protocol to evaluate findings before changing any code.`
+   - **When** `Final Delivery Gate` is `FAIL (OPEN)` or `PLAN VETO`:
+     `Completed: Audit failed (<Final Delivery Gate>) — fail report written to <appDataDir>/brain/<subagent-id>/audit_fail_round_<N>.md (pass report: <appDataDir>/brain/<subagent-id>/audit_pass_round_<N>.md). Trigger the challenge protocol to evaluate findings and open bug-classification skill before changing any code.`
+   - **When** `Final Delivery Gate` is `FAIL (CLOSED)`:
+     `Completed: Audit failed (FAIL (CLOSED)) — fail report written to <appDataDir>/brain/<subagent-id>/audit_fail_round_<N>.md (pass report: <appDataDir>/brain/<subagent-id>/audit_pass_round_<N>.md). Trigger the challenge protocol to evaluate findings before changing any code.`
 
 ## 5. Compaction Checkpointing & Monotonic Resume
 
