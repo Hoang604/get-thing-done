@@ -468,6 +468,7 @@ done
 CTX="${FG_GRAY}ctx ${BAR_COLOR}${BAR} ${NUM_COLOR}${PCT_FMT}%${R}"
 
 CUMULATIVE_IN=0
+CUMULATIVE_NET_IN=0
 CUMULATIVE_CACHE=0
 CUMULATIVE_MAX_CACHE=0
 CUMULATIVE_OUT=0
@@ -533,10 +534,12 @@ if [ -n "$CONV_ID" ]; then
   STATE_FILE="/tmp/agy_cumulative_${CONV_ID}"
   LAST_USAGE_SIG=$(cat "${STATE_FILE}.turn" 2>/dev/null || echo "")
   CUMULATIVE_IN=$(cat "${STATE_FILE}.sum" 2>/dev/null || echo "0")
+  CUMULATIVE_NET_IN=$(cat "${STATE_FILE}.net_in" 2>/dev/null || echo "0")
   CUMULATIVE_CACHE=$(cat "${STATE_FILE}.cache" 2>/dev/null || echo "0")
   CUMULATIVE_OUT=$(cat "${STATE_FILE}.out" 2>/dev/null || echo "0")
   CUMULATIVE_COST=$(cat "${STATE_FILE}.cost" 2>/dev/null || echo "0.0000")
   PREV_STEP_IN=$(cat "${STATE_FILE}.prev_in" 2>/dev/null || echo "0")
+  PREV_STEP_OUT=$(cat "${STATE_FILE}.prev_out" 2>/dev/null || echo "0")
 
   if [ -f "${STATE_FILE}.max_cache" ]; then
       CUMULATIVE_MAX_CACHE=$(cat "${STATE_FILE}.max_cache" 2>/dev/null || echo "0")
@@ -581,7 +584,19 @@ if [ -n "$CONV_ID" ]; then
           STEP_MAX_CACHE="$CACHE_TOKENS"
       fi
 
+      if [ "$PREV_STEP_IN" -le 0 ]; then
+          STEP_NET_IN="$STEP_IN_TOKENS"
+      elif [ "$STEP_IN_TOKENS" -gt "$PREV_STEP_IN" ]; then
+          STEP_NET_IN=$((STEP_IN_TOKENS - PREV_STEP_IN - PREV_STEP_OUT))
+          if [ "$STEP_NET_IN" -lt 0 ]; then
+              STEP_NET_IN=0
+          fi
+      else
+          STEP_NET_IN=0
+      fi
+
       CUMULATIVE_IN=$((CUMULATIVE_IN + STEP_IN_TOKENS))
+      CUMULATIVE_NET_IN=$((CUMULATIVE_NET_IN + STEP_NET_IN))
       CUMULATIVE_CACHE=$((CUMULATIVE_CACHE + CACHE_TOKENS))
       CUMULATIVE_MAX_CACHE=$((CUMULATIVE_MAX_CACHE + STEP_MAX_CACHE))
       CUMULATIVE_OUT=$((CUMULATIVE_OUT + OUT_TOKENS))
@@ -598,9 +613,11 @@ if [ -n "$CONV_ID" ]; then
 
       echo "$USAGE_SIG" > "${STATE_FILE}.turn"
       echo "$CUMULATIVE_IN" > "${STATE_FILE}.sum"
+      echo "$CUMULATIVE_NET_IN" > "${STATE_FILE}.net_in"
       echo "$CUMULATIVE_CACHE" > "${STATE_FILE}.cache"
       echo "$CUMULATIVE_MAX_CACHE" > "${STATE_FILE}.max_cache"
       echo "$STEP_IN_TOKENS" > "${STATE_FILE}.prev_in"
+      echo "$OUT_TOKENS" > "${STATE_FILE}.prev_out"
       echo "$CUMULATIVE_OUT" > "${STATE_FILE}.out"
       echo "$CUMULATIVE_COST_IN" > "${STATE_FILE}.cost_in"
       echo "$CUMULATIVE_COST_CACHE" > "${STATE_FILE}.cost_cache"
@@ -620,6 +637,14 @@ else
   CACHE_HIT_PCT="0.0"
   CACHE_HIT_PCT_SHORT="0"
 fi
+
+if [ "$CUMULATIVE_NET_IN" -gt 0 ]; then
+  OUT_IN_RATIO=$(LC_NUMERIC=C awk -v o="$CUMULATIVE_OUT" -v i="$CUMULATIVE_NET_IN" 'BEGIN { printf "%.2f", o / i }')
+else
+  OUT_IN_RATIO="0.00"
+fi
+
+RATIO_FMT="${FG_GRAY}out/in ${NUM_COLOR}${OUT_IN_RATIO}${R}"
 
 COST_IN_FMT=$(format_cost "$CUMULATIVE_COST_IN")
 COST_CACHE_FMT=$(format_cost "$CUMULATIVE_COST_CACHE")
@@ -650,7 +675,7 @@ LINE1="${S}${M}${V}${QUOTA_BLOCK}${E}"
 if [ "$COLS" -lt 80 ]; then
   LINE2=" ${CTX}${DOT}${IN_FMT}${SEP}${CACHE_FMT}${DOT}${COST_STR}"
 else
-  LINE2=" ${CTX}${DOT}${IN_FMT}${SEP}${CACHE_FMT}${SEP}${OUT_FMT}${DOT}${COST_STR}"
+  LINE2=" ${CTX}${DOT}${IN_FMT}${SEP}${CACHE_FMT}${SEP}${OUT_FMT}${SEP}${RATIO_FMT}${DOT}${COST_STR}"
 fi
 
 echo -e "${FG_GRAY}╭─${R} ${LINE1}"
