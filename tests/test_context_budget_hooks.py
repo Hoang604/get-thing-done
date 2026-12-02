@@ -2431,6 +2431,130 @@ class TestContextBudgetHooks(unittest.TestCase):
         self.assertIsNone(view_missing.min_rewind_target)
         self.assertIsNone(view_missing.last_active_step_index)
 
+    def test_resolve_guard_spec_ignores_mode_transitions_on_rewound_branches(
+        self,
+    ) -> None:
+        # Case A: Rewinding past an abandoned execute branch keeps boundary-plan mode active.
+        plan_transcript: Path = self.temp_dir / "rewind_plan_transcript.jsonl"
+        plan_steps: list[dict[str, object]] = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "/plan design auth flow",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": '"/home/user/.agents/skills/boundary-plan/SKILL.md"'},
+                    }
+                ],
+            },
+            {
+                "step_index": 2,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "execute",
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": '"/home/user/.agents/skills/execute/SKILL.md"'},
+                    }
+                ],
+            },
+        ]
+        plan_transcript.write_text(
+            "\n".join(json.dumps(s) for s in plan_steps) + "\n", encoding="utf-8"
+        )
+        self.assertEqual(resolve_guard_spec(str(plan_transcript)), DEFAULT_GUARD_SPEC)
+
+        with open(plan_transcript, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "refine milestone 1 details",
+                    }
+                )
+                + "\n"
+            )
+        self.assertEqual(
+            resolve_guard_spec(
+                str(plan_transcript), last_user_input="refine milestone 1 details"
+            ),
+            BOUNDARY_PLAN_GUARD_SPEC,
+        )
+
+        # Case B: Rewinding past an abandoned /plan branch returns to default mode.
+        default_transcript: Path = self.temp_dir / "rewind_default_transcript.jsonl"
+        default_steps: list[dict[str, object]] = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "fix typo in readme",
+            },
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "tool_calls": [],
+            },
+            {
+                "step_index": 2,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "/plan refactor api",
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "tool_calls": [
+                    {
+                        "name": "read_file",
+                        "args": {"Path": '"/home/user/.agents/skills/boundary-plan/SKILL.md"'},
+                    }
+                ],
+            },
+        ]
+        default_transcript.write_text(
+            "\n".join(json.dumps(s) for s in default_steps) + "\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            resolve_guard_spec(str(default_transcript)), BOUNDARY_PLAN_GUARD_SPEC
+        )
+
+        with open(default_transcript, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "just run the test suite",
+                    }
+                )
+                + "\n"
+            )
+        self.assertEqual(
+            resolve_guard_spec(
+                str(default_transcript), last_user_input="just run the test suite"
+            ),
+            DEFAULT_GUARD_SPEC,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

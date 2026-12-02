@@ -19,6 +19,7 @@ from compact_threshold_tracker import (
     conversation_state_lock,
     estimate_tool_call_tokens,
     is_compaction_step,
+    load_active_transcript_view,
     resolve_transcript_file,
     save_conversation_state,
     sync_conversation_and_thresholds,
@@ -289,60 +290,48 @@ def resolve_guard_spec(
         transcript_path, prefer_full=True
     )
     if target_file is not None:
-        try:
-            with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
-                for raw_line in f:
-                    line_str: str = raw_line.strip()
-                    if not line_str:
-                        continue
-                    try:
-                        step: object = json.loads(line_str)
-                    except Exception:
-                        continue
-                    if not isinstance(step, dict):
-                        continue
-                    if is_compaction_step(step):
-                        continue
-                    step_type: object = step.get("type")
-                    source: object = step.get("source")
-                    if step_type == "PLANNER_RESPONSE":
-                        mode, allow_execute_exit = _apply_planner_tool_calls(
-                            mode, step.get("tool_calls"), allow_execute_exit
+        for active_entry in load_active_transcript_view(target_file).steps:
+            step: dict[str, object] = active_entry.step
+            if is_compaction_step(step):
+                continue
+            step_type: object = step.get("type")
+            source: object = step.get("source")
+            if step_type == "PLANNER_RESPONSE":
+                mode, allow_execute_exit = _apply_planner_tool_calls(
+                    mode, step.get("tool_calls"), allow_execute_exit
+                )
+                continue
+
+            content_obj: object = step.get("content")
+            if not isinstance(content_obj, str):
+                continue
+
+            if step_type == "SYSTEM_MESSAGE" and source == "SYSTEM":
+                directive_text: str | None = _extract_subagent_directive_text(
+                    content_obj
+                )
+                if directive_text is not None:
+                    system_directive_texts.append(directive_text)
+                    if not saw_user_input and not saw_opening_system_msg:
+                        saw_opening_system_msg = True
+                        subagent_spec: GuardStep2Spec | None = (
+                            _load_subagent_checkpoint_spec(directive_text)
                         )
-                        continue
+                        if subagent_spec is not None:
+                            return subagent_spec
+                continue
 
-                    content_obj: object = step.get("content")
-                    if not isinstance(content_obj, str):
-                        continue
-
-                    if step_type == "SYSTEM_MESSAGE" and source == "SYSTEM":
-                        directive_text: str | None = _extract_subagent_directive_text(
-                            content_obj
+            if step_type == "USER_INPUT" and source != "SYSTEM":
+                saw_user_input = True
+                if is_explicit_user_text(content_obj):
+                    last_transcript_user_input = content_obj.strip()
+                    mode = apply_phase_markers(mode, content_obj)
+                    if mode == "boundary-plan":
+                        allow_execute_exit = not bool(
+                            PHASE_MARKER_RE.search(content_obj)
                         )
-                        if directive_text is not None:
-                            system_directive_texts.append(directive_text)
-                            if not saw_user_input and not saw_opening_system_msg:
-                                saw_opening_system_msg = True
-                                subagent_spec: GuardStep2Spec | None = (
-                                    _load_subagent_checkpoint_spec(directive_text)
-                                )
-                                if subagent_spec is not None:
-                                    return subagent_spec
-                        continue
-
-                    if step_type == "USER_INPUT" and source != "SYSTEM":
-                        saw_user_input = True
-                        if is_explicit_user_text(content_obj):
-                            last_transcript_user_input = content_obj.strip()
-                            mode = apply_phase_markers(mode, content_obj)
-                            if mode == "boundary-plan":
-                                allow_execute_exit = not bool(
-                                    PHASE_MARKER_RE.search(content_obj)
-                                )
-                            else:
-                                allow_execute_exit = False
-        except Exception:
-            pass
+                    else:
+                        allow_execute_exit = False
 
     if is_explicit_user_text(last_user_input):
         stripped_last_input: str = last_user_input.strip()
