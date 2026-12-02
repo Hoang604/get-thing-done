@@ -509,6 +509,95 @@ def resolve_transcript_file(
     return None
 
 
+@dataclass(frozen=True)
+class ActiveTranscriptStep:
+    line_idx: int
+    # None when a legacy or synthetic transcript line omits step_index.
+    step_index: int | None
+    step: dict[str, object]
+
+
+@dataclass(frozen=True)
+class TranscriptActiveView:
+    steps: tuple[ActiveTranscriptStep, ...]
+    total_lines: int
+    # Lowest rewind target step_index observed strictly after since_line; None if no rewind occurred after since_line.
+    min_rewind_target: int | None
+    # Highest step_index on the active branch; None if no active step carries step_index.
+    last_active_step_index: int | None
+
+
+def load_active_transcript_view(
+    transcript_file: Path, since_line: int = 0
+) -> TranscriptActiveView:
+    stack: list[ActiveTranscriptStep] = []
+    last_si: int | None = None
+    min_rewind_target: int | None = None
+    total_lines: int = 0
+
+    try:
+        with open(transcript_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line_idx, raw_line in enumerate(f, 1):
+                total_lines = line_idx
+                line_str: str = raw_line.strip()
+                if not line_str:
+                    continue
+                try:
+                    parsed: object = json.loads(line_str)
+                except Exception:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+
+                raw_si: object = parsed.get("step_index")
+                si: int | None = (
+                    raw_si
+                    if isinstance(raw_si, int)
+                    and not isinstance(raw_si, bool)
+                    and raw_si >= 0
+                    else None
+                )
+                if si is not None:
+                    if last_si is not None and si <= last_si:
+                        if line_idx > since_line:
+                            min_rewind_target = (
+                                si
+                                if min_rewind_target is None
+                                else min(min_rewind_target, si)
+                            )
+                        cut: int = len(stack)
+                        for idx in range(len(stack) - 1, -1, -1):
+                            entry_si: int | None = stack[idx].step_index
+                            if entry_si is not None:
+                                if entry_si >= si:
+                                    cut = idx
+                                else:
+                                    break
+                        del stack[cut:]
+                    last_si = si
+                stack.append(
+                    ActiveTranscriptStep(
+                        line_idx=line_idx,
+                        step_index=si,
+                        step=parsed,
+                    )
+                )
+    except OSError:
+        return TranscriptActiveView(
+            steps=(),
+            total_lines=0,
+            min_rewind_target=None,
+            last_active_step_index=None,
+        )
+
+    return TranscriptActiveView(
+        steps=tuple(stack),
+        total_lines=total_lines,
+        min_rewind_target=min_rewind_target,
+        last_active_step_index=last_si,
+    )
+
+
 def is_premature_summary_text(text: str) -> bool:
     if not text or not text.strip():
         return False
@@ -572,28 +661,59 @@ def sync_conversation_and_thresholds(
     target_file: Path | None = resolve_transcript_file(
         transcript_path, prefer_full=True
     )
-    lines: list[str] = []
-    if target_file is not None:
-        try:
-            with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()
-        except Exception:
-            lines = []
+    active_view: TranscriptActiveView | None = (
+        load_active_transcript_view(target_file, since_line=state.last_scanned_line)
+        if target_file is not None
+        else None
+    )
+
+    rewound: bool = active_view is not None and (
+        active_view.min_rewind_target is not None
+        or active_view.total_lines < state.last_scanned_line
+    )
+    db_update_after: int = start_after
+    effective_start_after: int = start_after
+    effective_scan_from: int = scan_from
+    if rewound and active_view is not None:
+        active_line_indices: set[int] = {entry.line_idx for entry in active_view.steps}
+        prev_tokens = 0
+        prev_turn = -1
+        warned_in_cycle = False
+        warned_at_tokens = 0
+        blocked_at_planner_turn = (
+            blocked_at_planner_turn
+            if blocked_at_planner_turn in active_line_indices
+            else 0
+        )
+        pending_turn_tokens = 0
+        post_resumed_at_planner_turn = (
+            post_resumed_at_planner_turn
+            if post_resumed_at_planner_turn in active_line_indices
+            else 0
+        )
+        stop_resumed_at_planner_turn = (
+            stop_resumed_at_planner_turn
+            if stop_resumed_at_planner_turn in active_line_indices
+            else 0
+        )
+        compaction_count = 0
+        last_compaction_turn = 0
+        pre_compaction_tokens = 0
+        pending_manual_compact = False
+        has_premature_summary = False
+        effective_start_after = 0
+        effective_scan_from = 0
+        last_scanned_line = active_view.total_lines
+    elif active_view is not None:
+        last_scanned_line = max(last_scanned_line, active_view.total_lines)
 
     model_str: str = fallback_model_name.strip()
 
-    for line_idx, raw_line in enumerate(lines, 1):
-        if line_idx <= scan_from:
+    for active_entry in active_view.steps if active_view is not None else ():
+        line_idx: int = active_entry.line_idx
+        if line_idx <= effective_scan_from:
             continue
-        line_str: str = raw_line.strip()
-        if not line_str:
-            continue
-        try:
-            step: object = json.loads(line_str)
-        except Exception:
-            continue
-        if not isinstance(step, dict):
-            continue
+        step: dict[str, object] = active_entry.step
 
         step_type: object = step.get("type")
         cur_tokens: int = extract_planner_input_tokens(step)
@@ -606,7 +726,7 @@ def sync_conversation_and_thresholds(
             has_premature_summary = is_premature_summary_text(
                 content_obj if isinstance(content_obj, str) else ""
             )
-        elif prev_turn > 0 or line_idx > start_after:
+        elif prev_turn > 0 or line_idx > effective_start_after:
             if is_compaction_step(step):
                 planner_out_tokens = 0
                 post_chars = 0
@@ -619,7 +739,7 @@ def sync_conversation_and_thresholds(
                 if isinstance(error_obj, str):
                     post_chars += len(error_obj)
 
-        if line_idx <= start_after:
+        if line_idx <= effective_start_after:
             continue
         last_scanned_line = max(last_scanned_line, line_idx)
 
@@ -673,6 +793,7 @@ def sync_conversation_and_thresholds(
             else prev_tokens
         )
         token_drop: bool = is_compaction_token_drop(baseline_tokens, cur_tokens)
+        can_update_db: bool = line_idx > db_update_after
 
         if token_drop or compacted_before_planner:
             warned_in_cycle = False
@@ -686,6 +807,7 @@ def sync_conversation_and_thresholds(
 
             if (
                 override_threshold is None
+                and can_update_db
                 and token_drop
                 and baseline_tokens >= MIN_AUTO_COMPACT_TOKENS
                 and not pending_manual_compact
@@ -705,7 +827,7 @@ def sync_conversation_and_thresholds(
         else:
             pre_compaction_tokens = 0
             pending_manual_compact = False
-            if override_threshold is None:
+            if override_threshold is None and can_update_db:
                 candidate_safe: int = min(
                     max(entry.max_safe_tokens, prev_tokens), MAX_COMPACT_THRESHOLD
                 )

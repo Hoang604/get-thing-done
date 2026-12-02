@@ -36,18 +36,25 @@ class TestReadFileGuard(unittest.TestCase):
         file_path.write_text(content, encoding="utf-8")
         return file_path
 
+    def _append_transcript(self, step: dict[str, object]) -> None:
+        with open(self.transcript, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(step) + "\n")
+
     def _pre(
         self,
         args: dict[str, object],
         tool_name: str = "read_file",
         conv_id: str | None = None,
         transcript: Path | None = None,
+        step_idx: int | None = None,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "conversationId": self.conv_id if conv_id is None else conv_id,
             "transcriptPath": str(self.transcript if transcript is None else transcript),
             "toolCall": {"name": tool_name, "args": args},
         }
+        if step_idx is not None:
+            payload["stepIdx"] = step_idx
         return evaluate_pre_tool_use(
             payload, state_dir=self.state_dir, compact_state_dir=self.compact_dir
         )
@@ -59,6 +66,7 @@ class TestReadFileGuard(unittest.TestCase):
         error: str = "",
         conv_id: str | None = None,
         transcript: Path | None = None,
+        step_idx: int | None = None,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "conversationId": self.conv_id if conv_id is None else conv_id,
@@ -67,6 +75,8 @@ class TestReadFileGuard(unittest.TestCase):
         }
         if error:
             payload["error"] = error
+        if step_idx is not None:
+            payload["stepIdx"] = step_idx
         return evaluate_post_tool_use(
             payload, state_dir=self.state_dir, compact_state_dir=self.compact_dir
         )
@@ -430,6 +440,151 @@ class TestReadFileGuard(unittest.TestCase):
                         check=True,
                     )
                     self.assertEqual(json.loads(proc.stdout), expected)
+
+    def test_rewind_prunes_post_rewind_reads_and_preserves_pre_rewind_reads_even_after_step_idx_catches_up(
+        self,
+    ) -> None:
+        f_before: Path = self._make_lines_file("src/before.py", 40)
+        f_exact: Path = self._make_lines_file("src/exact.py", 40)
+        f_after: Path = self._make_lines_file("src/skill.md", 58)
+        f_split: Path = self._make_lines_file("src/split.py", 120)
+
+        self._append_transcript({"step_index": 10, "type": "GENERIC"})
+        self._post({"Path": str(f_before), "StartLine": 1, "EndLine": 40}, step_idx=10)
+        self._append_transcript({"step_index": 11, "type": "GENERIC"})
+        self._post({"Path": str(f_split), "StartLine": 1, "EndLine": 50}, step_idx=11)
+
+        self._append_transcript({"step_index": 218, "type": "USER_INPUT"})
+        self._post({"Path": str(f_exact), "StartLine": 1, "EndLine": 40}, step_idx=218)
+        self._append_transcript({"step_index": 219, "type": "PLANNER_RESPONSE"})
+        self._append_transcript({"step_index": 220, "type": "GENERIC"})
+        self._post({"Path": str(f_after), "StartLine": 1, "EndLine": 58}, step_idx=220)
+        self._append_transcript({"step_index": 224, "type": "GENERIC"})
+        self._post({"Path": str(f_split), "StartLine": 51, "EndLine": 100}, step_idx=224)
+        self._append_transcript({"step_index": 226, "type": "SYSTEM_MESSAGE"})
+
+        self.assertEqual(
+            self._pre({"Path": str(f_after), "StartLine": 1, "EndLine": 58}, step_idx=227).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_split), "StartLine": 1, "EndLine": 100}, step_idx=227).get("decision"),
+            "deny",
+        )
+
+        # Rewind to step_index=218 and advance past 220 before reading f_after again.
+        self._append_transcript({"step_index": 218, "type": "USER_INPUT"})
+        self._append_transcript({"step_index": 263, "type": "PLANNER_RESPONSE"})
+
+        self.assertEqual(
+            self._pre({"Path": str(f_after), "StartLine": 1, "EndLine": 58}, step_idx=264),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_exact), "StartLine": 1, "EndLine": 40}, step_idx=264),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_before), "StartLine": 1, "EndLine": 40}, step_idx=265).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_split), "StartLine": 1, "EndLine": 100}, step_idx=266),
+            {"decision": "allow", "overwrite": {"StartLine": 51}},
+        )
+
+        # New-branch read recorded after rewind must survive subsequent non-rewind steps.
+        self._post({"Path": str(f_after), "StartLine": 1, "EndLine": 58}, step_idx=264)
+        self._append_transcript({"step_index": 265, "type": "GENERIC"})
+        self.assertEqual(
+            self._pre({"Path": str(f_after), "StartLine": 1, "EndLine": 58}, step_idx=266).get("decision"),
+            "deny",
+        )
+
+    def test_rewind_prunes_post_rewind_unblocks_handles_multiple_rewinds_missing_step_idx_and_truncation(
+        self,
+    ) -> None:
+        f_unblock_pre: Path = self._make_lines_file("src/unblock_pre.py", 40)
+        f_unblock_post: Path = self._make_lines_file("src/unblock_post.py", 40)
+        f_multi: Path = self._make_lines_file("src/multi.py", 40)
+        f_no_step: Path = self._make_lines_file("src/no_step.py", 40)
+
+        self._append_transcript({"step_index": 5, "type": "GENERIC"})
+        self._post({"Path": str(f_unblock_pre)}, tool_name="edit_file", error="mismatch", step_idx=5)
+        self._append_transcript({"step_index": 15, "type": "GENERIC"})
+        self._post({"Path": str(f_multi), "StartLine": 1, "EndLine": 40}, step_idx=15)
+        self._append_transcript({"step_index": 19, "type": "PLANNER_RESPONSE"})
+        # Omit stepIdx so guard infers step_index from transcript (19 -> 20).
+        self._post({"Path": str(f_no_step), "StartLine": 1, "EndLine": 40})
+        self._append_transcript({"step_index": 20, "type": "GENERIC"})
+        self._post({"Path": str(f_unblock_post)}, tool_name="edit_file", error="mismatch", step_idx=20)
+        self._append_transcript({"step_index": 21, "type": "PLANNER_RESPONSE"})
+
+        # Multiple rewinds before next hook call: minimum target is 12.
+        self._append_transcript({"step_index": 18, "type": "USER_INPUT"})
+        self._append_transcript({"step_index": 22, "type": "PLANNER_RESPONSE"})
+        self._append_transcript({"step_index": 12, "type": "USER_INPUT"})
+        self._append_transcript({"step_index": 13, "type": "PLANNER_RESPONSE"})
+
+        self.assertEqual(
+            self._pre({"Path": str(f_multi), "StartLine": 1, "EndLine": 40}, step_idx=14),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_no_step), "StartLine": 1, "EndLine": 40}, step_idx=14),
+            {"decision": "allow"},
+        )
+
+        # Post-rewind unblock at step 20 was revoked, so a new read is now guarded again.
+        self._post({"Path": str(f_unblock_post), "StartLine": 1, "EndLine": 40}, step_idx=14)
+        self.assertEqual(
+            self._pre({"Path": str(f_unblock_post), "StartLine": 1, "EndLine": 40}, step_idx=15).get("decision"),
+            "deny",
+        )
+
+        # Pre-rewind unblock at step 5 remains active.
+        self._post({"Path": str(f_unblock_pre), "StartLine": 1, "EndLine": 40}, step_idx=15)
+        self.assertEqual(
+            self._pre({"Path": str(f_unblock_pre), "StartLine": 1, "EndLine": 40}, step_idx=16),
+            {"decision": "allow"},
+        )
+
+        # Transcript truncation on disk prunes entries beyond the new tail step_index.
+        self.transcript.write_text(
+            json.dumps({"step_index": 5, "type": "GENERIC"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_unblock_post), "StartLine": 1, "EndLine": 40}, step_idx=6),
+            {"decision": "allow"},
+        )
+
+        # Legacy state schema on disk (2-tuple ranges and list unblocked_files) fails open cleanly.
+        state_file: Path = self.state_dir / f"{self.conv_id}.json"
+        state_file.write_text(
+            json.dumps(
+                {
+                    "compaction_count": 0,
+                    "transcript_mtime_ns": 0,
+                    "transcript_size": 0,
+                    "transcript_compactions": 0,
+                    "files": {
+                        str(f_multi): {
+                            "mtime_ns": f_multi.stat().st_mtime_ns,
+                            "size": f_multi.stat().st_size,
+                            "sha256": "legacy",
+                            "ranges": [[1, 40]],
+                        }
+                    },
+                    "unblocked_files": [str(f_unblock_pre)],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._pre({"Path": str(f_multi), "StartLine": 1, "EndLine": 40}, step_idx=7),
+            {"decision": "allow"},
+        )
 
 
 if __name__ == "__main__":

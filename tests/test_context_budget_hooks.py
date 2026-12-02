@@ -17,6 +17,7 @@ from compact_threshold_tracker import (
     MAX_COMPACT_THRESHOLD,
     estimate_read_file_tokens,
     estimate_tool_call_tokens,
+    load_active_transcript_view,
     load_conversation_state,
     load_thresholds_db,
     sync_conversation_and_thresholds,
@@ -2218,6 +2219,217 @@ class TestContextBudgetHooks(unittest.TestCase):
         self.assertEqual(entry_after.compact_threshold, 800_000)
         self.assertEqual(state_after.compaction_count, 1)
         self.assertEqual(load_thresholds_db(self.thresholds_file), {})
+
+    def test_rewind_folds_abandoned_branch_without_false_auto_compact_or_stale_tokens(
+        self,
+    ) -> None:
+        self._append_step(
+            {
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "input_tokens": 70_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+            }
+        )
+        self._append_step(
+            {
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "go deep",
+            }
+        )
+        self._append_step(
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "input_tokens": 70_000,
+                "cache_read_tokens": 400_000,
+                "output_tokens": 200,
+            }
+        )
+        warn_res = evaluate_budget_guard(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertTrue(bool(warn_res.get("injectSteps")))
+        pre_rewind_state = load_conversation_state(self.state_dir, self.conv_id)
+        self.assertEqual(pre_rewind_state.last_tokens, 470_000)
+        self.assertTrue(pre_rewind_state.warned_in_cycle)
+
+        # Rewind back to step_index=1 before a new planner response arrives.
+        self._append_step(
+            {
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "different branch",
+            }
+        )
+        state_rewound, entry_rewound = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_rewound.last_tokens, 70_000)
+        self.assertEqual(state_rewound.compaction_count, 0)
+        self.assertFalse(state_rewound.warned_in_cycle)
+        self.assertEqual(entry_rewound.last_auto_compact_tokens, 0)
+
+        # New branch planner response at 80k must NOT be misclassified as an auto-compact drop from 470k.
+        self._append_step(
+            {
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "input_tokens": 80_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+            }
+        )
+        state_branch, entry_branch = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_branch.last_tokens, 80_000)
+        self.assertEqual(state_branch.compaction_count, 0)
+        self.assertEqual(entry_branch.last_auto_compact_tokens, 0)
+        self.assertEqual(entry_branch.compact_threshold, DEFAULT_COMPACT_THRESHOLD)
+
+        # Rewinding past a CHECKPOINT on an abandoned branch restores compaction_count.
+        self._append_step(
+            {
+                "step_index": 3,
+                "type": "CHECKPOINT",
+                "source": "SYSTEM",
+                "content": "<CONTEXT_SUMMARY>",
+            }
+        )
+        state_comp, _ = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_comp.compaction_count, 1)
+
+        self._append_step(
+            {
+                "step_index": 2,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "rewind before checkpoint",
+            }
+        )
+        state_uncomp, _ = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_uncomp.compaction_count, 0)
+        self.assertEqual(state_uncomp.last_tokens, 70_000)
+
+        # Truncating the transcript on disk shrinks last_scanned_line so newly appended lines are processed.
+        self.transcript_file.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "input_tokens": 70_000,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 200,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        state_trunc, _ = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_trunc.last_tokens, 70_000)
+        self.assertEqual(state_trunc.last_scanned_line, 1)
+
+        self._append_step(
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "input_tokens": 95_000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+            }
+        )
+        state_post_trunc, _ = sync_conversation_and_thresholds(
+            conv_id=self.conv_id,
+            fallback_model_name="Gemini 4 Argon (High)",
+            transcript_path=str(self.transcript_file),
+            state_dir=self.state_dir,
+            thresholds_file=self.thresholds_file,
+        )
+        self.assertEqual(state_post_trunc.last_tokens, 95_000)
+
+    def test_load_active_transcript_view_handles_malformed_lines_bool_step_index_and_since_line(
+        self,
+    ) -> None:
+        raw_lines: list[str] = [
+            json.dumps({"type": "SYSTEM_MESSAGE", "content": "leading-no-index"}),
+            "{malformed-json",
+            "[1, 2, 3]",
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "u0"}),
+            json.dumps({"step_index": True, "type": "GENERIC", "content": "bool-si"}),
+            json.dumps({"step_index": -3, "type": "GENERIC", "content": "neg-si"}),
+            json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "content": "p1"}),
+            json.dumps({"type": "GENERIC", "content": "interleaved-none"}),
+            json.dumps({"step_index": 2, "type": "GENERIC", "content": "g2"}),
+            json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "rewind-to-1"}),
+            json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "p2"}),
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "rewind-to-0"}),
+        ]
+        self.transcript_file.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+        view_all = load_active_transcript_view(self.transcript_file, since_line=0)
+        self.assertEqual(view_all.total_lines, len(raw_lines))
+        self.assertEqual(view_all.min_rewind_target, 0)
+        self.assertEqual(view_all.last_active_step_index, 0)
+        self.assertEqual(
+            [(s.step_index, s.step.get("content")) for s in view_all.steps],
+            [(None, "leading-no-index"), (0, "rewind-to-0")],
+        )
+
+        view_after_first = load_active_transcript_view(
+            self.transcript_file, since_line=10
+        )
+        self.assertEqual(view_after_first.min_rewind_target, 0)
+
+        view_caught_up = load_active_transcript_view(
+            self.transcript_file, since_line=view_all.total_lines
+        )
+        self.assertIsNone(view_caught_up.min_rewind_target)
+
+        view_missing = load_active_transcript_view(self.temp_dir / "missing.jsonl")
+        self.assertEqual(view_missing.steps, ())
+        self.assertEqual(view_missing.total_lines, 0)
+        self.assertIsNone(view_missing.min_rewind_target)
+        self.assertIsNone(view_missing.last_active_step_index)
 
 
 if __name__ == "__main__":
