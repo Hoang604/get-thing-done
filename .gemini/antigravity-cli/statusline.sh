@@ -52,6 +52,8 @@ RAW_INPUT=$(cat)
   read -r RUNNING_SUBAGENTS
   read -r TOOL_CONFIRM_PENDING
   read -r EFFORT
+  read -r Q5H_RESET_TIME
+  read -r QWK_RESET_TIME
   read -r DUMMY
 } <<< "$(
   echo "$RAW_INPUT" | jq -r '
@@ -76,8 +78,10 @@ RAW_INPUT=$(cat)
     ([.subagents[]? | select(.status == "running")] | length),
     (.tool_confirmation_pending // false),
     (.model.effort // ""),
+    (.quota["gemini-5h"].reset_time // .quota["3p-5h"].reset_time // .quotas["gemini-5h"].reset_time // ."gemini-5h".reset_time // ""),
+    (.quota["gemini-weekly"].reset_time // .quota["3p-weekly"].reset_time // .quotas["gemini-weekly"].reset_time // ."gemini-weekly".reset_time // ""),
     "EOF"
-  ' 2>/dev/null || printf "idle\n0\n\nfalse\n\n80\n0\n0\n0\n0\n\n\n\n\n\n\n0\n0\n0\nfalse\n\nEOF\n"
+  ' 2>/dev/null || printf "idle\n0\n\nfalse\n\n80\n0\n0\n0\n0\n\n\n\n\n\n\n0\n0\n0\nfalse\n\n\n\nEOF\n"
 )"
 
 # ─── Write Raw Input to tmp/conversation_id/turn-<x>/statusline_input.json ───
@@ -88,12 +92,6 @@ if [ -n "$CONV_ID" ]; then
   mkdir -p "$SAVE_DIR" 2>/dev/null || true
   printf "%s\n" "$RAW_INPUT" > "${SAVE_DIR}/statusline_input.json" 2>/dev/null || true
   printf "%s\n" "$RAW_INPUT" > "${CONV_STATUS_DIR}/latest.json" 2>/dev/null || true
-fi
-
-# ─── Passive Gemini Quota-to-USD Trace Ingestion (Non-Blocking) ──────────────
-QUOTA_TRACER="${HOME}/.gemini/config/scripts/quota_tracer.py"
-if [ -n "$RAW_INPUT" ] && [ -x "$QUOTA_TRACER" ]; then
-  { printf "%s\n" "$RAW_INPUT" | python3 "$QUOTA_TRACER" ingest; } >/dev/null 2>&1 &
 fi
 
 # ─── Helper Formatters ───────────────────────────────────────────────────────
@@ -480,55 +478,68 @@ CUMULATIVE_COST="0.0000"
 PRICE_IN=0
 PRICE_CACHE=0
 PRICE_OUT=0
+MODEL_FAMILY=""
 
 case "$MODEL" in
-  *"3.1 Pro"*)
+  *"3.1 Pro"*|*"gemini-3.1-pro"*)
       PRICE_IN=2.00
       PRICE_CACHE=0.50
       PRICE_OUT=12.00
+      MODEL_FAMILY="Gemini 3.1 Pro"
       ;;
-  *"3.5 Flash"*)
+  *"3.5 Flash"*|*"gemini-3.5-flash"*)
       PRICE_IN=1.50
       PRICE_CACHE=0.15
       PRICE_OUT=9.00
+      MODEL_FAMILY="Gemini 3.5 Flash"
       ;;
-  *"4 Hydrogen"*)
+  *"4 Hydrogen"*|*"gemini-4-hydrogen"*)
       PRICE_IN=1.50
       PRICE_CACHE=0.075
       PRICE_OUT=7.50
+      MODEL_FAMILY="Gemini 4 Hydrogen"
       ;;
-  *"4 Argon"*)
+  *"4 Argon"*|*"gemini-4-argon"*)
       PRICE_IN=2.0
       PRICE_CACHE=0.1
       PRICE_OUT=10.0
+      MODEL_FAMILY="Gemini 4 Argon"
       ;;
   *"4 Carbon"*|*"gemini-4-carbon"*)
       PRICE_IN=2.0
       PRICE_CACHE=0.1
       PRICE_OUT=10.0
+      MODEL_FAMILY="Gemini 4 Carbon"
       ;;
   *"4 Neon"*|*"gemini-4-neon"*)
       PRICE_IN=3.00
       PRICE_CACHE=0.15
       PRICE_OUT=15.00
+      MODEL_FAMILY="Gemini 4 Neon"
       ;;
-  *"3.7 Flash"*)
+  *"3.7 Flash"*|*"gemini-3.7-flash"*)
       PRICE_IN=0.75
       PRICE_CACHE=0.075
       PRICE_OUT=3.5
+      MODEL_FAMILY="Gemini 3.7 Flash"
       ;;
 
   *"Claude Sonnet 4.6"*)
       PRICE_IN=3.00
       PRICE_CACHE=0.30
       PRICE_OUT=15.00
+      MODEL_FAMILY="Claude Sonnet 4.6"
       ;;
   *"Claude Opus 4.6"*)
       PRICE_IN=5.00
       PRICE_CACHE=0.50
       PRICE_OUT=25.00
+      MODEL_FAMILY="Claude Opus 4.6"
       ;;
 esac
+
+LAST_STEP_CACHE_PCT=""
+LAST_RESP_TS=0
 
 if [ -n "$CONV_ID" ]; then
   STATE_FILE="/tmp/agy_cumulative_${CONV_ID}"
@@ -540,6 +551,9 @@ if [ -n "$CONV_ID" ]; then
   CUMULATIVE_COST=$(cat "${STATE_FILE}.cost" 2>/dev/null || echo "0.0000")
   PREV_STEP_IN=$(cat "${STATE_FILE}.prev_in" 2>/dev/null || echo "0")
   PREV_STEP_OUT=$(cat "${STATE_FILE}.prev_out" 2>/dev/null || echo "0")
+  LAST_STEP_CACHE_PCT=$(cat "${STATE_FILE}.step_cache" 2>/dev/null || echo "")
+  LAST_RESP_TS=$(cat "${STATE_FILE}.resp_ts" 2>/dev/null || echo "0")
+  [[ "$LAST_RESP_TS" =~ ^[0-9]+$ ]] || LAST_RESP_TS=0
 
   if [ -f "${STATE_FILE}.max_cache" ]; then
       CUMULATIVE_MAX_CACHE=$(cat "${STATE_FILE}.max_cache" 2>/dev/null || echo "0")
@@ -623,6 +637,96 @@ if [ -n "$CONV_ID" ]; then
       echo "$CUMULATIVE_COST_CACHE" > "${STATE_FILE}.cost_cache"
       echo "$CUMULATIVE_COST_OUT" > "${STATE_FILE}.cost_out"
       echo "$CUMULATIVE_COST" > "${STATE_FILE}.cost"
+
+      # Record per-step cache hit percentage on non-compacted steps with meaningful prior context.
+      if [ "$PREV_STEP_IN" -ge 10000 ] && [ "$STEP_IN_TOKENS" -ge $(( (PREV_STEP_IN * 7) / 10 )) ] && [ "$STEP_MAX_CACHE" -gt 0 ]; then
+          LAST_STEP_CACHE_PCT=$(( (CACHE_TOKENS * 100) / STEP_MAX_CACHE ))
+          echo "$LAST_STEP_CACHE_PCT" > "${STATE_FILE}.step_cache"
+      else
+          LAST_STEP_CACHE_PCT=""
+          echo "" > "${STATE_FILE}.step_cache"
+      fi
+      LAST_RESP_TS="$NOW"
+      echo "$LAST_RESP_TS" > "${STATE_FILE}.resp_ts"
+  fi
+
+  # Gate passive quota_tracer ingestion using stable reset_time window keys (never raw countdowns).
+  QUOTA_TRACER="${AGY_QUOTA_TRACER:-${HOME}/.gemini/config/scripts/quota_tracer.py}"
+  Q5H_WIN_KEY="$Q5H_RESET_TIME"
+  if [ -z "$Q5H_WIN_KEY" ] && [[ "${Q5H_RESET%.*}" =~ ^[0-9]+$ ]] && [ "${Q5H_RESET%.*}" -gt 0 ]; then
+      Q5H_WIN_KEY="b$(( (NOW + ${Q5H_RESET%.*} + 150) / 300 ))"
+  fi
+  QWK_WIN_KEY="$QWK_RESET_TIME"
+  if [ -z "$QWK_WIN_KEY" ] && [[ "${QWK_RESET%.*}" =~ ^[0-9]+$ ]] && [ "${QWK_RESET%.*}" -gt 0 ]; then
+      QWK_WIN_KEY="b$(( (NOW + ${QWK_RESET%.*} + 150) / 300 ))"
+  fi
+  INGEST_SIG="${USAGE_SIG}|${Q5H_FRAC}|${Q5H_WIN_KEY}|${QWK_FRAC}|${QWK_WIN_KEY}|${RUNNING_SUBAGENTS}"
+  LAST_INGEST_SIG=$(cat "${STATE_FILE}.ingest_sig" 2>/dev/null || echo "")
+  LAST_INGEST_TS=$(cat "${STATE_FILE}.ingest_ts" 2>/dev/null || echo "0")
+  [[ "$LAST_INGEST_TS" =~ ^[0-9]+$ ]] || LAST_INGEST_TS=0
+  SHOULD_INGEST=0
+  if [ "$INGEST_SIG" != "$LAST_INGEST_SIG" ]; then
+      SHOULD_INGEST=1
+  elif [ "${RUNNING_SUBAGENTS:-0}" -gt 0 ] 2>/dev/null && [ $((NOW - LAST_INGEST_TS)) -ge 30 ]; then
+      SHOULD_INGEST=1
+  fi
+  if [ "$SHOULD_INGEST" -eq 1 ] && [ -n "$RAW_INPUT" ] && [ -x "$QUOTA_TRACER" ]; then
+      echo "$INGEST_SIG" > "${STATE_FILE}.ingest_sig" 2>/dev/null || true
+      echo "$NOW" > "${STATE_FILE}.ingest_ts" 2>/dev/null || true
+      { printf "%s\n" "$RAW_INPUT" | python3 "$QUOTA_TRACER" ingest; } >/dev/null 2>&1 &
+  fi
+fi
+
+# ─── Cache Drop Badge & Static Estimated TTL Display ─────────────────────────
+CACHE_DROP_BADGE=""
+if [[ "$LAST_STEP_CACHE_PCT" =~ ^[0-9]+$ ]] && [ "$LAST_STEP_CACHE_PCT" -lt 30 ]; then
+  CACHE_DROP_BADGE=" ${FG_BRIGHT_RED}${B}▼${LAST_STEP_CACHE_PCT}%${R}"
+fi
+
+TTL_BADGE=""
+TTL_SNAPSHOT="${AGY_CACHE_TTL_FILE:-/tmp/agy_cache_ttl.json}"
+if [ -n "$MODEL_FAMILY" ] && [ -s "$TTL_SNAPSHOT" ]; then
+  TTL_STATUS=""
+  TTL_EST_SEC=0
+  TTL_LOW_SEC=0
+  TTL_HIGH_SEC=0
+  {
+    IFS= read -r TTL_STATUS || true
+    IFS= read -r TTL_EST_SEC || true
+    IFS= read -r TTL_LOW_SEC || true
+    IFS= read -r TTL_HIGH_SEC || true
+  } < <(
+    jq -r --arg fam "$MODEL_FAMILY" '
+      if (type == "object") and (.[$fam] | type == "object") then
+        .[$fam] | (
+          (if (.status | type) == "string" then (.status | gsub("[\r\n]"; "")) else "" end),
+          (if (.est_sec | type) == "number" then (.est_sec | floor) else 0 end),
+          (if (.low_sec | type) == "number" then (.low_sec | floor) else 0 end),
+          (if (.high_sec | type) == "number" then (.high_sec | floor) else 0 end)
+        )
+      else
+        "", 0, 0, 0
+      end
+    ' "$TTL_SNAPSHOT" 2>/dev/null || printf "\n0\n0\n0\n"
+  )
+  [[ "$TTL_EST_SEC" =~ ^[0-9]+$ ]] || TTL_EST_SEC=0
+  [[ "$TTL_LOW_SEC" =~ ^[0-9]+$ ]] || TTL_LOW_SEC=0
+  [[ "$TTL_HIGH_SEC" =~ ^[0-9]+$ ]] || TTL_HIGH_SEC=0
+  if [ "$TTL_STATUS" = "converged" ] && [ "$TTL_EST_SEC" -gt 0 ] && [ "$LAST_RESP_TS" -gt 0 ]; then
+    EXP_EPOCH=$((LAST_RESP_TS + TTL_EST_SEC))
+    EXP_HHMM=$(date -d "@${EXP_EPOCH}" +%H:%M 2>/dev/null || echo "")
+    EST_MIN=$(( (TTL_EST_SEC + 30) / 60 ))
+    if [ -n "$EXP_HHMM" ]; then
+      if [ "$COLS" -ge 120 ]; then
+        TTL_BADGE=" ${FG_GRAY}· ~${EXP_HHMM} (est ${EST_MIN}m)${R}"
+      elif [ "$COLS" -ge 85 ]; then
+        TTL_BADGE=" ${FG_GRAY}· ~${EXP_HHMM}${R}"
+      fi
+    fi
+  elif [ "$TTL_STATUS" = "bounded" ] && [ "$COLS" -ge 120 ] && [ "$TTL_LOW_SEC" -gt 0 ] && [ "$TTL_HIGH_SEC" -gt 0 ]; then
+    LOW_MIN=$(( (TTL_LOW_SEC + 30) / 60 ))
+    HIGH_MIN=$(( (TTL_HIGH_SEC + 30) / 60 ))
+    TTL_BADGE=" ${FG_GRAY}· ttl ${LOW_MIN}-${HIGH_MIN}m${R}"
   fi
 fi
 
@@ -653,17 +757,17 @@ COST_FMT=$(format_cost "$CUMULATIVE_COST")
 
 if [ "$COLS" -ge 120 ]; then
   IN_FMT="${FG_GRAY}total input ${NUM_COLOR}${IN_COMPACT}${R} ${FG_GRAY}(${FG_BRIGHT_GREEN}\$${COST_IN_FMT}${FG_GRAY})${R}"
-  CACHE_FMT="${FG_GRAY}cache hit ${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}(${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT}%${R}${FG_GRAY} · ${FG_BRIGHT_GREEN}\$${COST_CACHE_FMT}${FG_GRAY})${R}"
+  CACHE_FMT="${FG_GRAY}cache hit ${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}(${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT}%${R}${CACHE_DROP_BADGE}${FG_GRAY} · ${FG_BRIGHT_GREEN}\$${COST_CACHE_FMT}${FG_GRAY})${R}${TTL_BADGE}"
   OUT_FMT="${FG_GRAY}output ${NUM_COLOR}${OUT_COMPACT}${R} ${FG_GRAY}(${FG_BRIGHT_GREEN}\$${COST_OUT_FMT}${FG_GRAY})${R}"
   COST_STR="${FG_GRAY}Σ ${R}${FG_BRIGHT_GREEN}${B}\$${COST_FMT}${R}"
 elif [ "$COLS" -ge 85 ]; then
   IN_FMT="${NUM_COLOR}${IN_COMPACT}${R} ${FG_GRAY}in (${FG_BRIGHT_GREEN}\$${COST_IN_FMT}${FG_GRAY})${R}"
-  CACHE_FMT="${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}cache (${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT}%${R}${FG_GRAY} · ${FG_BRIGHT_GREEN}\$${COST_CACHE_FMT}${FG_GRAY})${R}"
+  CACHE_FMT="${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}cache (${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT}%${R}${CACHE_DROP_BADGE}${FG_GRAY} · ${FG_BRIGHT_GREEN}\$${COST_CACHE_FMT}${FG_GRAY})${R}${TTL_BADGE}"
   OUT_FMT="${NUM_COLOR}${OUT_COMPACT}${R} ${FG_GRAY}out (${FG_BRIGHT_GREEN}\$${COST_OUT_FMT}${FG_GRAY})${R}"
   COST_STR="${FG_GRAY}Σ ${R}${FG_BRIGHT_GREEN}${B}\$${COST_FMT}${R}"
 else
   IN_FMT="${NUM_COLOR}${IN_COMPACT}${R} ${FG_GRAY}in${R}"
-  CACHE_FMT="${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}cache (${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT_SHORT}%${R}${FG_GRAY})${R}"
+  CACHE_FMT="${NUM_COLOR}${CACHE_COMPACT}${R} ${FG_GRAY}cache (${FG_BRIGHT_CYAN}${B}${CACHE_HIT_PCT_SHORT}%${R}${CACHE_DROP_BADGE}${FG_GRAY})${R}"
   OUT_FMT="${NUM_COLOR}${OUT_COMPACT}${R} ${FG_GRAY}out${R}"
   COST_ROUND=$(awk -v c="$CUMULATIVE_COST" 'BEGIN { printf "%.2f", c }')
   COST_STR="${FG_GRAY}Σ ${R}${FG_BRIGHT_GREEN}${B}\$${COST_ROUND}${R}"

@@ -291,6 +291,119 @@ class TestReadFileGuard(unittest.TestCase):
             "deny",
         )
 
+    def test_write_requires_prior_read_and_both_write_and_edit_reject_stale_disk_changes(
+        self,
+    ) -> None:
+        existing: Path = self._make_lines_file("src/existing.py", 15)
+        new_file: Path = self.root / "src" / "brand_new.py"
+
+        # New file and Append=True are always allowed without prior read
+        self.assertEqual(
+            self._pre({"Path": str(new_file), "Content": "x = 1\n"}, tool_name="write_file"),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre(
+                {"Path": str(existing), "Content": "# tail\n", "Append": True},
+                tool_name="write_file",
+            ),
+            {"decision": "allow"},
+        )
+
+        # Overwriting an unread existing file is denied; edit_file on unread file is allowed (rg -A N flow)
+        self.assertEqual(
+            self._pre(
+                {"Path": str(existing), "Content": "new\n", "Overwrite": True},
+                tool_name="write_file",
+            ).get("decision"),
+            "deny",
+        )
+        self.assertEqual(
+            self._pre({"Path": str(existing)}, tool_name="edit_file"),
+            {"decision": "allow"},
+        )
+
+        # After reading, both write_file(Overwrite=True) and edit_file are allowed
+        self._post({"Path": str(existing), "StartLine": 1, "EndLine": 15})
+        self.assertEqual(
+            self._pre(
+                {"Path": str(existing), "Content": "new\n", "Overwrite": True},
+                tool_name="write_file",
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(existing)}, tool_name="edit_file"),
+            {"decision": "allow"},
+        )
+
+        # After successful edit_file, follow-up edit/write and re-read are all allowed
+        existing.write_text("edited by agent\n", encoding="utf-8")
+        self._post({"Path": str(existing)}, tool_name="edit_file")
+        self.assertEqual(
+            self._pre({"Path": str(existing)}, tool_name="edit_file"),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre(
+                {"Path": str(existing), "Content": "v2\n", "Overwrite": True},
+                tool_name="write_file",
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(existing), "StartLine": 1, "EndLine": 1}),
+            {"decision": "allow"},
+        )
+
+        # External modification invalidates fingerprint -> both edit_file and write_file denied,
+        # and retrying without re-reading MUST stay denied (no bypass on retry).
+        existing.write_text("changed externally by user\n", encoding="utf-8")
+        first_edit_deny = self._pre({"Path": str(existing)}, tool_name="edit_file")
+        second_edit_deny = self._pre({"Path": str(existing)}, tool_name="edit_file")
+        self.assertEqual(first_edit_deny.get("decision"), "deny")
+        self.assertEqual(second_edit_deny.get("decision"), "deny")
+        self.assertIn("changed on disk", str(second_edit_deny.get("reason")))
+
+        first_write_deny = self._pre(
+            {"Path": str(existing), "Content": "v3\n", "Overwrite": True},
+            tool_name="write_file",
+        )
+        second_write_deny = self._pre(
+            {"Path": str(existing), "Content": "v3\n", "Overwrite": True},
+            tool_name="write_file",
+        )
+        self.assertEqual(first_write_deny.get("decision"), "deny")
+        self.assertEqual(second_write_deny.get("decision"), "deny")
+        self.assertIn("changed on disk", str(second_write_deny.get("reason")))
+
+        # Re-reading refreshes fingerprint and unlocks edit_file/write_file again
+        self.assertEqual(
+            self._pre({"Path": str(existing), "StartLine": 1, "EndLine": 1}),
+            {"decision": "allow"},
+        )
+        self._post({"Path": str(existing), "StartLine": 1, "EndLine": 1})
+        self.assertEqual(
+            self._pre({"Path": str(existing)}, tool_name="edit_file"),
+            {"decision": "allow"},
+        )
+
+        # Failed edit unblocks reads; re-read refreshes fingerprint so retry overwrite/edit works
+        self._post({"Path": str(existing)}, tool_name="edit_file", error="target mismatch")
+        self._post({"Path": str(existing), "StartLine": 1, "EndLine": 1})
+        self.assertEqual(
+            self._pre(
+                {"Path": str(existing), "Content": "v4\n", "Overwrite": True},
+                tool_name="write_file",
+            ),
+            {"decision": "allow"},
+        )
+        existing.write_text("external after unblock\n", encoding="utf-8")
+        self.assertEqual(
+            self._pre({"Path": str(existing)}, tool_name="edit_file").get("decision"),
+            "deny",
+        )
+
     def test_post_tool_use_respects_800_line_and_46kb_truncation_and_skips_errors(self) -> None:
         short_f: Path = self._make_lines_file("src/short.py", 30)
         self._post({"Path": str(short_f), "StartLine": 1, "EndLine": 20}, error="denied")

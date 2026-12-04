@@ -78,6 +78,8 @@ chmod +x "$TARGET_DIR/config/scripts/skill_usage_tracker.py"
 chmod +x "$TARGET_DIR/config/scripts/loop_hook.py"
 chmod +x "$TARGET_DIR/config/scripts/decision_harvester_hook.py"
 chmod +x "$TARGET_DIR/config/scripts/worktree_isolation_guard.py"
+chmod +x "$TARGET_DIR/config/scripts/shell_command_guard.py"
+chmod +x "$TARGET_DIR/config/scripts/hook_dispatcher.py"
 chmod +x "$TARGET_DIR/config/scripts/quota_tracer.py"
 
 # Install Codex hooks and merge them with existing user hooks.

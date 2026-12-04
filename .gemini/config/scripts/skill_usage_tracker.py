@@ -19,6 +19,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from compact_threshold_tracker import (
+    TranscriptActiveView,
     conversation_state_lock,
     resolve_transcript_file,
     sanitize_id,
@@ -393,42 +394,59 @@ def save_turn_state(state_dir: Path, state: SkillTurnState) -> None:
         pass
 
 
-def resolve_current_user_turn(transcript_path: str) -> tuple[str | None, int]:
-    target_file: Path | None = resolve_transcript_file(
-        transcript_path, prefer_full=False
-    )
-    if target_file is None:
-        return None, 0
-
-    try:
-        with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
-            lines: list[str] = f.readlines()
-    except Exception:
-        return None, 0
-
+def resolve_current_user_turn(
+    transcript_path: str,
+    active_view: TranscriptActiveView | None = None,
+) -> tuple[str | None, int]:
     user_turn_count: int = 0
     latest_explicit: tuple[int, dict[str, object]] | None = None
     latest_non_system: tuple[int, dict[str, object]] | None = None
 
-    for line_idx, raw_line in enumerate(lines, 1):
-        line_str: str = raw_line.strip()
-        if not line_str:
-            continue
+    if active_view is not None:
+        for entry in active_view.steps:
+            step: dict[str, object] = entry.step
+            line_idx: int = entry.line_idx
+            if step.get("type") != "USER_INPUT":
+                continue
+            source: object = step.get("source")
+            if source == "SYSTEM":
+                continue
+            user_turn_count += 1
+            latest_non_system = (line_idx, step)
+            if source == "USER_EXPLICIT":
+                latest_explicit = (line_idx, step)
+    else:
+        target_file: Path | None = resolve_transcript_file(
+            transcript_path, prefer_full=False
+        )
+        if target_file is None:
+            return None, 0
+
         try:
-            step: object = json.loads(line_str)
+            with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
+                lines: list[str] = f.readlines()
         except Exception:
-            continue
-        if not isinstance(step, dict):
-            continue
-        if step.get("type") != "USER_INPUT":
-            continue
-        source: object = step.get("source")
-        if source == "SYSTEM":
-            continue
-        user_turn_count += 1
-        latest_non_system = (line_idx, step)
-        if source == "USER_EXPLICIT":
-            latest_explicit = (line_idx, step)
+            return None, 0
+
+        for line_idx, raw_line in enumerate(lines, 1):
+            line_str: str = raw_line.strip()
+            if not line_str:
+                continue
+            try:
+                parsed_step: object = json.loads(line_str)
+            except Exception:
+                continue
+            if not isinstance(parsed_step, dict):
+                continue
+            if parsed_step.get("type") != "USER_INPUT":
+                continue
+            source = parsed_step.get("source")
+            if source == "SYSTEM":
+                continue
+            user_turn_count += 1
+            latest_non_system = (line_idx, parsed_step)
+            if source == "USER_EXPLICIT":
+                latest_explicit = (line_idx, parsed_step)
 
     chosen: tuple[int, dict[str, object]] | None = (
         latest_explicit if latest_explicit is not None else latest_non_system
@@ -459,6 +477,7 @@ def evaluate_pre_invocation(
     home_dir: Path | None = None,
     skill_roots: Sequence[Path] | None = None,
     now_str: str | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     last_user_obj: object = payload.get("lastUserInput")
     if not isinstance(last_user_obj, str) or not last_user_obj.strip():
@@ -480,7 +499,9 @@ def evaluate_pre_invocation(
 
     with conversation_state_lock(state_dir, clean_conv_id):
         state: SkillTurnState = load_turn_state(state_dir, clean_conv_id)
-        transcript_turn_key, user_count = resolve_current_user_turn(transcript_path)
+        transcript_turn_key, user_count = resolve_current_user_turn(
+            transcript_path, active_view=active_view
+        )
 
         if transcript_turn_key is not None:
             if (
@@ -529,6 +550,7 @@ def evaluate_post_tool_use(
     usage_file: Path = DEFAULT_USAGE_FILE,
     state_dir: Path = DEFAULT_STATE_DIR,
     now_str: str | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     skill_name: str | None = extract_invoked_skill(payload)
     if skill_name is None:
@@ -545,7 +567,9 @@ def evaluate_post_tool_use(
 
     with conversation_state_lock(state_dir, clean_conv_id):
         state: SkillTurnState = load_turn_state(state_dir, clean_conv_id)
-        transcript_turn_key, user_count = resolve_current_user_turn(transcript_path)
+        transcript_turn_key, user_count = resolve_current_user_turn(
+            transcript_path, active_view=active_view
+        )
 
         if transcript_turn_key is not None:
             recorded: list[str] = (

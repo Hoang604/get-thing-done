@@ -13,9 +13,15 @@ fi
 
 if [ -n "$CONV_ID" ]; then
     ASK_FILE="/tmp/agy_ask_${CONV_ID}"
+    CLEAN_CONV_ID=$(printf '%s' "$CONV_ID" | sed 's/[^a-zA-Z0-9_-]/_/g')
+    REQ_TS_FILE="${AGY_REQ_TS_DIR:-/tmp}/agy_req_ts_${CLEAN_CONV_ID:-default}"
 
     case "$EVENT" in
-        pre_invocation|post_ask)
+        pre_invocation)
+            echo "0" > "$ASK_FILE" 2>/dev/null || true
+            date +%s > "$REQ_TS_FILE" 2>/dev/null || true
+            ;;
+        post_ask)
             echo "0" > "$ASK_FILE" 2>/dev/null || true
             ;;
         pre_ask)

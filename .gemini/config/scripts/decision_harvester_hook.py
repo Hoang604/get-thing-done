@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -14,10 +15,21 @@ try:
 except ImportError:
     fcntl = None
 
-try:
-    import yaml
-except ImportError:
-    yaml = None
+_YAML_UNLOADED: object = object()
+_yaml_module: object = _YAML_UNLOADED
+
+
+def _load_yaml_module() -> object:
+    global _yaml_module
+    if _yaml_module is _YAML_UNLOADED:
+        try:
+            import yaml as _imported_yaml
+
+            _yaml_module = _imported_yaml
+        except ImportError:
+            _yaml_module = None
+    return _yaml_module
+
 
 SCRIPT_DIR: Path = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -26,6 +38,8 @@ if str(SCRIPT_DIR) not in sys.path:
 from compact_threshold_tracker import (
     DEFAULT_STATE_DIR as DEFAULT_COMPACT_STATE_DIR,
     DEFAULT_THRESHOLDS_FILE,
+    ConversationTokenState,
+    TranscriptActiveView,
     conversation_state_lock,
     parse_non_negative_int,
     resolve_transcript_file,
@@ -196,6 +210,7 @@ class DecisionFileEntry:
     rel_path: str
     # None when an existing .md file in decisions_dir lacks valid frontmatter `when`.
     when: str | None
+    age_days: int = 0
 
 
 @contextmanager
@@ -217,13 +232,16 @@ def harvester_state_lock(state_dir: Path, lock_name: str) -> Iterator[None]:
 
 
 def _parse_simple_yaml_mapping(text: str) -> dict[str, object]:
-    if yaml is not None:
-        try:
-            loaded: object = yaml.safe_load(text)
-            if isinstance(loaded, dict):
-                return {str(k): v for k, v in loaded.items()}
-        except Exception:
-            pass
+    yaml_mod: object = _load_yaml_module()
+    if yaml_mod is not None:
+        safe_load: object = getattr(yaml_mod, "safe_load", None)
+        if callable(safe_load):
+            try:
+                loaded: object = safe_load(text)
+                if isinstance(loaded, dict):
+                    return {str(k): v for k, v in loaded.items()}
+            except Exception:
+                pass
 
     result: dict[str, object] = {}
     lines: list[str] = text.splitlines()
@@ -357,13 +375,14 @@ def render_existing_decisions_summary(
         return f"Existing decision files in `{clean_dir}/` (0): none."
     lines: list[str] = [f"Existing decision files in `{clean_dir}/` ({len(entries)}):"]
     for entry in entries:
+        age_suffix: str = f" (updated {entry.age_days}d ago)" if entry.age_days >= 1 else ""
         if entry.when is not None:
             lines.append(
-                f"- `{entry.rel_path}` — `when`: {json.dumps(entry.when, ensure_ascii=False)}"
+                f"- `{entry.rel_path}`{age_suffix} — `when`: {json.dumps(entry.when, ensure_ascii=False)}"
             )
         else:
             lines.append(
-                f"- `{entry.rel_path}` — missing valid `when` frontmatter"
+                f"- `{entry.rel_path}`{age_suffix} — missing valid `when` frontmatter"
             )
     return "\n".join(lines)
 
@@ -461,19 +480,32 @@ def extract_decision_when(md_file: Path) -> str | None:
 
 
 def collect_decision_entries(
-    workspace_root: Path, decisions_rel_dir: str = DEFAULT_DECISIONS_REL_DIR
+    workspace_root: Path,
+    decisions_rel_dir: str = DEFAULT_DECISIONS_REL_DIR,
+    *,
+    now_ts: float | None = None,
 ) -> list[DecisionFileEntry]:
     decisions_dir: Path = workspace_root / decisions_rel_dir
     if not decisions_dir.is_dir():
         return []
 
+    ref_ts: float = time.time() if now_ts is None else now_ts
     entries: list[DecisionFileEntry] = []
     for md_file in sorted(decisions_dir.glob("*.md")):
         if not md_file.is_file():
             continue
         when_cond: str | None = extract_decision_when(md_file)
         rel_path: str = md_file.relative_to(workspace_root).as_posix()
-        entries.append(DecisionFileEntry(rel_path=rel_path, when=when_cond))
+        age_days: int = 0
+        try:
+            delta_sec: float = ref_ts - md_file.stat().st_mtime
+            if delta_sec >= 86400.0:
+                age_days = int(delta_sec // 86400.0)
+        except OSError:
+            age_days = 0
+        entries.append(
+            DecisionFileEntry(rel_path=rel_path, when=when_cond, age_days=age_days)
+        )
     return entries
 
 
@@ -659,8 +691,20 @@ def is_explicit_user_message_step(step: dict[str, object]) -> bool:
 def count_user_messages_since(
     transcript_path: str,
     after_line: int,
+    active_view: TranscriptActiveView | None = None,
 ) -> tuple[int, int]:
     """Return (new_user_msgs, new_last_scanned_line)."""
+    if active_view is not None:
+        new_user_msgs: int = 0
+        cur_line: int = after_line
+        for entry in active_view.steps:
+            if entry.line_idx <= after_line:
+                continue
+            cur_line = max(cur_line, entry.line_idx)
+            if is_explicit_user_message_step(entry.step):
+                new_user_msgs += 1
+        return new_user_msgs, cur_line
+
     target_file: Path | None = resolve_transcript_file(transcript_path)
     if target_file is None:
         return 0, after_line
@@ -671,8 +715,8 @@ def count_user_messages_since(
     except Exception:
         return 0, after_line
 
-    new_user_msgs: int = 0
-    cur_line: int = after_line
+    new_user_msgs = 0
+    cur_line = after_line
 
     for line_idx, raw_line in enumerate(lines, 1):
         if line_idx <= after_line:
@@ -706,6 +750,11 @@ TOOL_PATH_KEYS: tuple[str, ...] = (
 
 def _extract_workspace_paths_from_dict(obj: dict[str, object]) -> list[Path]:
     out: list[Path] = []
+    ws_paths_obj: object = obj.get("workspacePaths")
+    if isinstance(ws_paths_obj, list):
+        for item in ws_paths_obj:
+            if isinstance(item, str) and item.strip():
+                out.append(Path(os.path.expanduser(item.strip())))
     for key in ("workspacePath", "cwd", "project_dir", "current_dir"):
         val: object = obj.get(key)
         if isinstance(val, str) and val.strip():
@@ -759,27 +808,11 @@ def _extract_statusline_workspace_candidates(
     return out
 
 
-def _extract_transcript_workspace_candidates(transcript_path: str) -> list[Path]:
-    target_file: Path | None = resolve_transcript_file(transcript_path)
-    if target_file is None:
-        return []
-    try:
-        with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
-            lines: list[str] = f.readlines()
-    except Exception:
-        return []
-
+def _extract_workspace_candidates_from_steps(
+    steps: Sequence[dict[str, object]],
+) -> list[Path]:
     out: list[Path] = []
-    for raw_line in reversed(lines[-200:]):
-        line_str: str = raw_line.strip()
-        if not line_str:
-            continue
-        try:
-            step: object = json.loads(line_str)
-        except Exception:
-            continue
-        if not isinstance(step, dict):
-            continue
+    for step in reversed(steps[-200:]):
         tool_calls_obj: object = step.get("tool_calls")
         if not isinstance(tool_calls_obj, list):
             continue
@@ -802,16 +835,60 @@ def _extract_transcript_workspace_candidates(transcript_path: str) -> list[Path]
     return out
 
 
+def _extract_transcript_workspace_candidates(
+    transcript_path: str,
+    active_view: TranscriptActiveView | None = None,
+) -> list[Path]:
+    if active_view is not None:
+        return _extract_workspace_candidates_from_steps(
+            [entry.step for entry in active_view.steps]
+        )
+    target_file: Path | None = resolve_transcript_file(transcript_path)
+    if target_file is None:
+        return []
+    try:
+        with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
+            lines: list[str] = f.readlines()
+    except Exception:
+        return []
+
+    parsed_steps: list[dict[str, object]] = []
+    for raw_line in lines[-200:]:
+        line_str: str = raw_line.strip()
+        if not line_str:
+            continue
+        try:
+            step: object = json.loads(line_str)
+        except Exception:
+            continue
+        if isinstance(step, dict):
+            parsed_steps.append(step)
+    return _extract_workspace_candidates_from_steps(parsed_steps)
+
+
+def _find_gtd_root(candidates: Sequence[Path]) -> Path | None:
+    for start_path in candidates:
+        try:
+            curr: Path = start_path.resolve()
+        except Exception:
+            continue
+        for ancestor in (curr, *curr.parents):
+            if (ancestor / ".gtd").is_dir():
+                return ancestor
+    return None
+
+
 def resolve_workspace_root(
     payload: dict[str, object],
     fallback_root: Path | None = None,
     state_dir: Path = DEFAULT_STATE_DIR,
     statusline_dir: Path = DEFAULT_STATUSLINE_DIR,
+    active_view: TranscriptActiveView | None = None,
 ) -> Path:
     base: Path = fallback_root if fallback_root is not None else Path.cwd()
-    candidates: list[Path] = []
+    early_candidates: list[Path] = []
 
-    candidates.extend(_extract_workspace_paths_from_dict(payload))
+    early_candidates.extend(_extract_workspace_paths_from_dict(payload))
 
     tool_call_obj: object = payload.get("toolCall")
     if isinstance(tool_call_obj, dict):
@@ -821,7 +898,7 @@ def resolve_workspace_root(
                 arg_val: object = args_obj.get(arg_key)
                 if isinstance(arg_val, str) and arg_val.strip():
                     p: Path = Path(os.path.expanduser(arg_val.strip()))
-                    candidates.append(p if p.is_dir() else p.parent)
+                    early_candidates.append(p if p.is_dir() else p.parent)
 
     conv_id_obj: object = payload.get("conversationId")
     clean_conv_id: str = sanitize_id(
@@ -832,32 +909,66 @@ def resolve_workspace_root(
             state_dir, clean_conv_id
         )
         if prior_state.workspace_root:
-            candidates.append(
+            early_candidates.append(
                 Path(os.path.expanduser(prior_state.workspace_root))
             )
-        candidates.extend(
+        early_candidates.extend(
             _extract_statusline_workspace_candidates(
                 statusline_dir, clean_conv_id
             )
         )
 
+    matched: Path | None = _find_gtd_root(early_candidates)
+    if matched is not None:
+        return matched
+
     transcript_obj: object = payload.get("transcriptPath")
-    if isinstance(transcript_obj, str) and transcript_obj.strip():
-        candidates.extend(
-            _extract_transcript_workspace_candidates(transcript_obj.strip())
+    if active_view is not None or (
+        isinstance(transcript_obj, str) and transcript_obj.strip()
+    ):
+        transcript_candidates: list[Path] = _extract_transcript_workspace_candidates(
+            transcript_obj.strip() if isinstance(transcript_obj, str) else "",
+            active_view=active_view,
         )
+        matched_t: Path | None = _find_gtd_root(transcript_candidates)
+        if matched_t is not None:
+            return matched_t
 
-    candidates.append(base)
-
-    for start_path in candidates:
-        try:
-            curr: Path = start_path.resolve()
-        except Exception:
-            continue
-        for ancestor in (curr, *curr.parents):
-            if (ancestor / ".gtd").is_dir():
-                return ancestor
+    matched_base: Path | None = _find_gtd_root((base,))
+    if matched_base is not None:
+        return matched_base
     return base.resolve()
+
+
+def evaluate_session_start(
+    conv_id: str,
+    workspace_root: Path,
+    state_dir: Path = DEFAULT_STATE_DIR,
+) -> dict[str, object]:
+    """Sync decisions index on cold new-session prefix before the first model call."""
+    config: DecisionHarvesterConfig = load_harvester_config(workspace_root)
+    decisions_dir: Path = workspace_root / config.decisions_dir
+    if not config.enabled and not decisions_dir.is_dir():
+        return {"injectSteps": []}
+
+    clean_conv_id: str = sanitize_id(conv_id or "default")
+    resolved_ws: str = str(workspace_root.resolve())
+    with harvester_state_lock(state_dir, clean_conv_id):
+        state: DecisionHarvesterState = load_harvester_state(state_dir, clean_conv_id)
+        current_fp: str = compute_decisions_fingerprint(
+            workspace_root, config.decisions_dir
+        )
+        sync_decisions_index(workspace_root, config.decisions_dir)
+        updated_state: DecisionHarvesterState = DecisionHarvesterState(
+            conversation_id=clean_conv_id,
+            messages_since_cycle_start=state.messages_since_cycle_start,
+            injected_in_cycle=state.injected_in_cycle,
+            last_planner_turn=state.last_planner_turn,
+            decisions_fingerprint=current_fp,
+            workspace_root=resolved_ws,
+        )
+        save_harvester_state(state_dir, updated_state)
+    return {"injectSteps": []}
 
 
 def evaluate_pre_invocation(
@@ -865,6 +976,9 @@ def evaluate_pre_invocation(
     transcript_path: str,
     workspace_root: Path,
     state_dir: Path = DEFAULT_STATE_DIR,
+    compact_state: ConversationTokenState | None = None,
+    active_view: TranscriptActiveView | None = None,
+    now_ts: float | None = None,
 ) -> dict[str, object]:
     config: DecisionHarvesterConfig = load_harvester_config(workspace_root)
     if not config.enabled:
@@ -876,7 +990,7 @@ def evaluate_pre_invocation(
         state: DecisionHarvesterState = load_harvester_state(state_dir, clean_conv_id)
 
         entries: list[DecisionFileEntry] = collect_decision_entries(
-            workspace_root, config.decisions_dir
+            workspace_root, config.decisions_dir, now_ts=now_ts
         )
         has_indexed_entries: bool = any(e.when is not None for e in entries)
 
@@ -890,38 +1004,51 @@ def evaluate_pre_invocation(
             not in target_rules_file.read_text(encoding="utf-8", errors="ignore")
         )
 
-        if current_fp != state.decisions_fingerprint or target_missing_block:
-            sync_decisions_index(workspace_root, config.decisions_dir)
-
-        compact_state_dir: Path = (
-            DEFAULT_COMPACT_STATE_DIR
-            if state_dir == DEFAULT_STATE_DIR
-            else state_dir / "compact_state"
-        )
-        thresholds_file: Path = (
-            DEFAULT_THRESHOLDS_FILE
-            if state_dir == DEFAULT_STATE_DIR
-            else state_dir / "compact_thresholds.json"
-        )
-        with conversation_state_lock(compact_state_dir, clean_conv_id):
-            compact_state, _ = sync_conversation_and_thresholds(
-                conv_id=clean_conv_id,
-                fallback_model_name="",
-                transcript_path=transcript_path,
-                state_dir=compact_state_dir,
-                thresholds_file=thresholds_file,
+        resolved_compact_state: ConversationTokenState
+        if compact_state is not None:
+            resolved_compact_state = compact_state
+        else:
+            compact_state_dir: Path = (
+                DEFAULT_COMPACT_STATE_DIR
+                if state_dir == DEFAULT_STATE_DIR
+                else state_dir / "compact_state"
             )
+            thresholds_file: Path = (
+                DEFAULT_THRESHOLDS_FILE
+                if state_dir == DEFAULT_STATE_DIR
+                else state_dir / "compact_thresholds.json"
+            )
+            with conversation_state_lock(compact_state_dir, clean_conv_id):
+                resolved_compact_state, _ = sync_conversation_and_thresholds(
+                    conv_id=clean_conv_id,
+                    fallback_model_name="",
+                    transcript_path=transcript_path,
+                    state_dir=compact_state_dir,
+                    thresholds_file=thresholds_file,
+                    active_view=active_view,
+                )
 
+        is_first_invocation: bool = state.last_planner_turn < 0
         compacted: bool = (
             state.last_planner_turn >= 0
-            and compact_state.last_compaction_turn > state.last_planner_turn
+            and resolved_compact_state.last_compaction_turn > state.last_planner_turn
         )
+        # Only mutate GEMINI.md/AGENTS.md on cold-prefix boundaries so mid-window prompt cache stays intact.
+        # On compaction, sync unconditionally (sync_decisions_index is idempotent) because mid-session
+        # updates recorded decisions_fingerprint without rewriting the rules file.
+        if compacted or (
+            is_first_invocation
+            and (current_fp != state.decisions_fingerprint or target_missing_block)
+        ):
+            sync_decisions_index(workspace_root, config.decisions_dir)
+
         scan_after: int = max(
-            state.last_planner_turn, compact_state.last_compaction_turn
+            state.last_planner_turn, resolved_compact_state.last_compaction_turn
         )
         new_user_msgs, new_turn = count_user_messages_since(
             transcript_path=transcript_path,
             after_line=scan_after,
+            active_view=active_view,
         )
 
         msgs: int = 0 if compacted else state.messages_since_cycle_start
@@ -1005,15 +1132,9 @@ def evaluate_post_tool_use(
             and current_fp != state.decisions_fingerprint
         )
         decision_file_modified: bool = fp_changed or mutated_via_tool
-        should_sync: bool = (
-            current_fp != state.decisions_fingerprint or mutated_via_tool
-        )
-
-        if should_sync:
-            sync_decisions_index(workspace_root, config.decisions_dir)
 
         if (
-            should_sync
+            current_fp != state.decisions_fingerprint
             or decision_file_modified
             or state.workspace_root != resolved_ws
         ):
@@ -1026,7 +1147,7 @@ def evaluate_post_tool_use(
                 ),
                 injected_in_cycle=state.injected_in_cycle,
                 last_planner_turn=state.last_planner_turn,
-                decisions_fingerprint=current_fp if should_sync else state.decisions_fingerprint,
+                decisions_fingerprint=current_fp,
                 workspace_root=resolved_ws,
             )
             save_harvester_state(state_dir, updated_state)
@@ -1035,6 +1156,7 @@ def evaluate_post_tool_use(
 
 
 def main() -> None:
+    mode: str = sys.argv[1].strip().lower() if len(sys.argv) > 1 else ""
     try:
         raw_input: str = sys.stdin.read()
         payload: object = json.loads(raw_input) if raw_input.strip() else {}
@@ -1047,6 +1169,13 @@ def main() -> None:
         return
 
     workspace_root: Path = resolve_workspace_root(payload)
+    conv_id_obj: object = payload.get("conversationId")
+    conv_id: str = conv_id_obj if isinstance(conv_id_obj, str) else "default"
+
+    if mode in ("session_start", "sessionstart") or payload.get("hookEventName") == "SessionStart":
+        print(json.dumps(evaluate_session_start(conv_id=conv_id, workspace_root=workspace_root)))
+        return
+
     tool_call_obj: object = payload.get("toolCall")
 
     if isinstance(tool_call_obj, dict):
@@ -1057,8 +1186,6 @@ def main() -> None:
         print(json.dumps(post_res))
         return
 
-    conv_id_obj: object = payload.get("conversationId")
-    conv_id: str = conv_id_obj if isinstance(conv_id_obj, str) else "default"
     transcript_obj: object = payload.get("transcriptPath")
     transcript_path: str = transcript_obj if isinstance(transcript_obj, str) else ""
 

@@ -219,6 +219,25 @@ class TestWorktreeIsolationGuard(unittest.TestCase):
         )
         self.assertEqual(valid_cmd, {"decision": "allow"})
 
+        # Quoted shell operators inside rg/python3 -c do not break worktree parsing
+        quoted_ops_cmd = guard.evaluate_pre_tool_use(
+            {
+                "conversationId": "conv-cmd",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            f'cd "{self.worktree_dir}" && '
+                            'rg "foo;bar|baz && qux" src/ && '
+                            'python3 -c "a=1; b=2"'
+                        )
+                    },
+                },
+            },
+            state_dir=self.state_dir,
+        )
+        self.assertEqual(quoted_ops_cmd, {"decision": "allow"})
+
     def test_unlocks_on_finishing_skill_read_or_worktree_removal(self) -> None:
         self.worktree_dir.mkdir(parents=True)
         guard.save_isolation_state(

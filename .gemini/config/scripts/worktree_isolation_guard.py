@@ -2,12 +2,13 @@
 import json
 import os
 import re
-import shlex
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 from compact_threshold_tracker import sanitize_id
+from shell_parser import ShellSegment, parse_shell_segments
 from skill_usage_tracker import extract_invoked_skill
 
 DEFAULT_STATE_DIR: Path = Path("/tmp/agy_worktree_state")
@@ -120,10 +121,6 @@ def extract_main_workspace_root(
     return base.resolve()
 
 
-def _split_shell_segments(cmd: str) -> list[str]:
-    return [seg.strip() for seg in re.split(r"&&|\|\||;|\n", cmd) if seg.strip()]
-
-
 def _resolve_shell_vars(token: str, env_vars: dict[str, str]) -> str:
     out: str = token
     for k, v in env_vars.items():
@@ -131,23 +128,11 @@ def _resolve_shell_vars(token: str, env_vars: dict[str, str]) -> str:
     return out
 
 
-def _collect_simple_shell_vars(segments: list[str]) -> dict[str, str]:
+def _collect_simple_shell_vars(segments: Sequence[ShellSegment]) -> dict[str, str]:
     env_vars: dict[str, str] = {}
-    assign_re: re.Pattern[str] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
     for seg in segments:
-        try:
-            tokens: list[str] = shlex.split(seg, posix=True)
-        except ValueError:
-            continue
-        if not tokens:
-            continue
-        for tok in tokens:
-            m: re.Match[str] | None = assign_re.match(tok)
-            if m is None:
-                break
-            var_name: str = m.group(1)
-            raw_val: str = _resolve_shell_vars(m.group(2), env_vars)
-            env_vars[var_name] = raw_val
+        for var_name, raw_val in seg.env_assignments:
+            env_vars[var_name] = _resolve_shell_vars(raw_val, env_vars)
     return env_vars
 
 
@@ -156,19 +141,14 @@ def parse_git_worktree_add_target(
 ) -> Path | None:
     if not GIT_WORKTREE_ADD_RE.search(command_line):
         return None
-    segments: list[str] = _split_shell_segments(command_line)
+    segments: tuple[ShellSegment, ...] | None = parse_shell_segments(command_line)
+    if not segments:
+        return None
     env_vars: dict[str, str] = _collect_simple_shell_vars(segments)
     current_dir: Path = base_dir
 
     for seg in segments:
-        try:
-            tokens: list[str] = shlex.split(seg, posix=True)
-        except ValueError:
-            continue
-        if not tokens:
-            continue
-        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", tokens[0]):
-            tokens.pop(0)
+        tokens: tuple[str, ...] = seg.tokens
         if not tokens:
             continue
 
@@ -230,19 +210,14 @@ def is_git_worktree_remove_for_target(
 ) -> bool:
     if not GIT_WORKTREE_REMOVE_RE.search(command_line):
         return False
-    segments: list[str] = _split_shell_segments(command_line)
+    segments: tuple[ShellSegment, ...] | None = parse_shell_segments(command_line)
+    if not segments:
+        return False
     env_vars: dict[str, str] = _collect_simple_shell_vars(segments)
     current_dir: Path = base_dir
 
     for seg in segments:
-        try:
-            tokens: list[str] = shlex.split(seg, posix=True)
-        except ValueError:
-            continue
-        if not tokens:
-            continue
-        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", tokens[0]):
-            tokens.pop(0)
+        tokens: tuple[str, ...] = seg.tokens
         if not tokens:
             continue
 
@@ -325,20 +300,13 @@ def _is_allowed_main_repo_customization(
 def _command_enters_worktree(
     command_line: str, main_root: Path, worktree_path: Path
 ) -> bool:
-    segments: list[str] = _split_shell_segments(command_line)
+    segments: tuple[ShellSegment, ...] | None = parse_shell_segments(command_line)
     if not segments:
         return False
     env_vars: dict[str, str] = _collect_simple_shell_vars(segments)
 
     for seg in segments:
-        try:
-            tokens: list[str] = shlex.split(seg, posix=True)
-        except ValueError:
-            return False
-        if not tokens:
-            continue
-        while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", tokens[0]):
-            tokens.pop(0)
+        tokens: tuple[str, ...] = seg.tokens
         if not tokens:
             continue
 
@@ -369,17 +337,19 @@ def _command_enters_worktree(
 def _command_references_outside_main_repo(
     command_line: str, main_root: Path, worktree_path: Path
 ) -> Path | None:
-    segments: list[str] = _split_shell_segments(command_line)
+    segments: tuple[ShellSegment, ...] | None = parse_shell_segments(command_line)
+    if not segments:
+        return None
     env_vars: dict[str, str] = _collect_simple_shell_vars(segments)
     main_resolved: Path = main_root.resolve()
     wt_resolved: Path = worktree_path.resolve()
 
     for seg in segments:
-        try:
-            tokens: list[str] = shlex.split(seg, posix=True)
-        except ValueError:
-            continue
-        for raw_tok in tokens:
+        candidate_tokens: list[str] = [
+            *(val for _, val in seg.env_assignments),
+            *seg.tokens,
+        ]
+        for raw_tok in candidate_tokens:
             if "=" in raw_tok and not raw_tok.startswith("/"):
                 _, raw_tok = raw_tok.split("=", 1)
             resolved_tok: str = _resolve_shell_vars(raw_tok, env_vars)

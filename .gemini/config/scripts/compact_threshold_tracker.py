@@ -525,6 +525,16 @@ class TranscriptActiveView:
     min_rewind_target: int | None
     # Highest step_index on the active branch; None if no active step carries step_index.
     last_active_step_index: int | None
+    # All (line_idx, target_step_index) rewind events seen during the scan so shared views serve multiple cursors.
+    rewind_events: tuple[tuple[int, int], ...] = ()
+
+    def min_rewind_after(self, since_line: int) -> int | None:
+        if self.rewind_events:
+            targets: list[int] = [
+                si for ln, si in self.rewind_events if ln > since_line
+            ]
+            return min(targets) if targets else None
+        return self.min_rewind_target if since_line == 0 else None
 
 
 def load_active_transcript_view(
@@ -533,6 +543,7 @@ def load_active_transcript_view(
     stack: list[ActiveTranscriptStep] = []
     last_si: int | None = None
     min_rewind_target: int | None = None
+    rewind_events: list[tuple[int, int]] = []
     total_lines: int = 0
 
     try:
@@ -559,6 +570,7 @@ def load_active_transcript_view(
                 )
                 if si is not None:
                     if last_si is not None and si <= last_si:
+                        rewind_events.append((line_idx, si))
                         if line_idx > since_line:
                             min_rewind_target = (
                                 si
@@ -588,6 +600,7 @@ def load_active_transcript_view(
             total_lines=0,
             min_rewind_target=None,
             last_active_step_index=None,
+            rewind_events=(),
         )
 
     return TranscriptActiveView(
@@ -595,6 +608,7 @@ def load_active_transcript_view(
         total_lines=total_lines,
         min_rewind_target=min_rewind_target,
         last_active_step_index=last_si,
+        rewind_events=tuple(rewind_events),
     )
 
 
@@ -629,6 +643,7 @@ def sync_conversation_and_thresholds(
     transcript_path: str,
     state_dir: Path = DEFAULT_STATE_DIR,
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
+    active_view: TranscriptActiveView | None = None,
 ) -> tuple[ConversationTokenState, ModelThresholdEntry]:
     clean_conv_id: str = sanitize_id(conv_id)
     override_threshold: int | None = _resolve_auto_compact_override(clean_conv_id)
@@ -658,19 +673,24 @@ def sync_conversation_and_thresholds(
     has_premature_summary: bool = state.has_premature_summary
     db_dirty: bool = False
 
-    target_file: Path | None = resolve_transcript_file(
-        transcript_path, prefer_full=True
-    )
-    active_view: TranscriptActiveView | None = (
-        load_active_transcript_view(target_file, since_line=state.last_scanned_line)
-        if target_file is not None
-        else None
-    )
+    resolved_view: TranscriptActiveView | None
+    if active_view is not None:
+        resolved_view = active_view
+    else:
+        target_file: Path | None = resolve_transcript_file(
+            transcript_path, prefer_full=True
+        )
+        resolved_view = (
+            load_active_transcript_view(target_file, since_line=state.last_scanned_line)
+            if target_file is not None
+            else None
+        )
 
-    rewound: bool = active_view is not None and (
-        active_view.min_rewind_target is not None
-        or active_view.total_lines < state.last_scanned_line
+    rewound: bool = resolved_view is not None and (
+        resolved_view.min_rewind_after(state.last_scanned_line) is not None
+        or resolved_view.total_lines < state.last_scanned_line
     )
+    active_view = resolved_view
     db_update_after: int = start_after
     effective_start_after: int = start_after
     effective_scan_from: int = scan_from

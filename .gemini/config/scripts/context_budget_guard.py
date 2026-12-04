@@ -14,6 +14,8 @@ from compact_threshold_tracker import (
     DEFAULT_STATE_DIR,
     DEFAULT_THRESHOLDS_FILE,
     ConversationTokenState,
+    ModelThresholdEntry,
+    TranscriptActiveView,
     apply_incoming_tool_tokens,
     compute_usage_percentage,
     conversation_state_lock,
@@ -278,7 +280,9 @@ def _apply_planner_tool_calls(
 
 
 def resolve_guard_spec(
-    transcript_path: str, last_user_input: str = ""
+    transcript_path: str,
+    last_user_input: str = "",
+    active_view: TranscriptActiveView | None = None,
 ) -> GuardStep2Spec:
     mode: StaticGuardMode = "default"
     allow_execute_exit: bool = False
@@ -286,11 +290,15 @@ def resolve_guard_spec(
     saw_opening_system_msg: bool = False
     last_transcript_user_input: str = ""
     system_directive_texts: list[str] = []
-    target_file: Path | None = resolve_transcript_file(
-        transcript_path, prefer_full=True
-    )
-    if target_file is not None:
-        for active_entry in load_active_transcript_view(target_file).steps:
+    resolved_view: TranscriptActiveView | None = active_view
+    if resolved_view is None:
+        target_file: Path | None = resolve_transcript_file(
+            transcript_path, prefer_full=True
+        )
+        if target_file is not None:
+            resolved_view = load_active_transcript_view(target_file)
+    if resolved_view is not None:
+        for active_entry in resolved_view.steps:
             step: dict[str, object] = active_entry.step
             if is_compaction_step(step):
                 continue
@@ -455,6 +463,8 @@ def evaluate_tool_budget_guard(
     tool_call: dict[str, object],
     state_dir: Path = DEFAULT_STATE_DIR,
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
+    preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     if not conv_id.strip():
         return {"decision": "allow"}
@@ -464,13 +474,17 @@ def evaluate_tool_budget_guard(
         return {"decision": "allow"}
 
     with conversation_state_lock(state_dir, conv_id):
-        state, entry = sync_conversation_and_thresholds(
-            conv_id=conv_id,
-            fallback_model_name=fallback_model_name,
-            transcript_path=transcript_path,
-            state_dir=state_dir,
-            thresholds_file=thresholds_file,
-        )
+        if preloaded is not None:
+            state, entry = preloaded
+        else:
+            state, entry = sync_conversation_and_thresholds(
+                conv_id=conv_id,
+                fallback_model_name=fallback_model_name,
+                transcript_path=transcript_path,
+                state_dir=state_dir,
+                thresholds_file=thresholds_file,
+                active_view=active_view,
+            )
 
         current_planner_turn: int = max(state.last_turn, 1)
         projected_state: ConversationTokenState = apply_incoming_tool_tokens(
@@ -502,7 +516,9 @@ def evaluate_tool_budget_guard(
         )
         save_conversation_state(state_dir, blocked_state)
 
-        guard_spec: GuardStep2Spec = resolve_guard_spec(transcript_path)
+        guard_spec: GuardStep2Spec = resolve_guard_spec(
+            transcript_path, active_view=active_view
+        )
         if is_first_block_in_turn:
             reason_msg: str = build_warning_message(
                 display_tokens,
@@ -529,18 +545,24 @@ def evaluate_budget_guard(
     state_dir: Path = DEFAULT_STATE_DIR,
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
     last_user_input: str = "",
+    preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     if not conv_id.strip():
         return {"injectSteps": []}
 
     with conversation_state_lock(state_dir, conv_id):
-        state, entry = sync_conversation_and_thresholds(
-            conv_id=conv_id,
-            fallback_model_name=fallback_model_name,
-            transcript_path=transcript_path,
-            state_dir=state_dir,
-            thresholds_file=thresholds_file,
-        )
+        if preloaded is not None:
+            state, entry = preloaded
+        else:
+            state, entry = sync_conversation_and_thresholds(
+                conv_id=conv_id,
+                fallback_model_name=fallback_model_name,
+                transcript_path=transcript_path,
+                state_dir=state_dir,
+                thresholds_file=thresholds_file,
+                active_view=active_view,
+            )
 
         effective_tokens: int = state.effective_tokens
         warn_threshold: int = int(entry.compact_threshold * WARN_RATIO)
@@ -567,7 +589,7 @@ def evaluate_budget_guard(
             )
             save_conversation_state(state_dir, updated_state)
             guard_spec: GuardStep2Spec = resolve_guard_spec(
-                transcript_path, last_user_input
+                transcript_path, last_user_input, active_view=active_view
             )
             msg: str = build_warning_message(
                 effective_tokens,
@@ -586,17 +608,23 @@ def _check_premature_summary_continuation(
     resumed_field: str,
     state_dir: Path,
     thresholds_file: Path,
+    preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> str | None:
     if not conv_id.strip():
         return None
     with conversation_state_lock(state_dir, conv_id):
-        state, entry = sync_conversation_and_thresholds(
-            conv_id=conv_id,
-            fallback_model_name=fallback_model_name,
-            transcript_path=transcript_path,
-            state_dir=state_dir,
-            thresholds_file=thresholds_file,
-        )
+        if preloaded is not None:
+            state, entry = preloaded
+        else:
+            state, entry = sync_conversation_and_thresholds(
+                conv_id=conv_id,
+                fallback_model_name=fallback_model_name,
+                transcript_path=transcript_path,
+                state_dir=state_dir,
+                thresholds_file=thresholds_file,
+                active_view=active_view,
+            )
         in_warning_window: bool = (
             state.warned_in_cycle or state.blocked_at_planner_turn > 0
         )
@@ -618,7 +646,9 @@ def _check_premature_summary_continuation(
                 **{resumed_field: state.last_turn},
             ),
         )
-        guard_spec: GuardStep2Spec = resolve_guard_spec(transcript_path)
+        guard_spec: GuardStep2Spec = resolve_guard_spec(
+            transcript_path, active_view=active_view
+        )
         return build_premature_summary_continue_message(
             state.effective_tokens,
             entry.compact_threshold,
@@ -632,6 +662,8 @@ def evaluate_post_invocation_guard(
     transcript_path: str,
     state_dir: Path = DEFAULT_STATE_DIR,
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
+    preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     msg: str | None = _check_premature_summary_continuation(
         conv_id,
@@ -640,6 +672,8 @@ def evaluate_post_invocation_guard(
         "post_resumed_at_planner_turn",
         state_dir,
         thresholds_file,
+        preloaded=preloaded,
+        active_view=active_view,
     )
     if msg is None:
         return {"injectSteps": []}
@@ -656,6 +690,8 @@ def evaluate_stop_guard(
     termination_reason: str = "NO_TOOL_CALL",
     state_dir: Path = DEFAULT_STATE_DIR,
     thresholds_file: Path = DEFAULT_THRESHOLDS_FILE,
+    preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None,
+    active_view: TranscriptActiveView | None = None,
 ) -> dict[str, object]:
     if termination_reason.strip().upper() in NON_CONTINUABLE_STOP_REASONS:
         return {"decision": "allow"}
@@ -666,6 +702,8 @@ def evaluate_stop_guard(
         "stop_resumed_at_planner_turn",
         state_dir,
         thresholds_file,
+        preloaded=preloaded,
+        active_view=active_view,
     )
     if msg is None:
         return {"decision": "allow"}

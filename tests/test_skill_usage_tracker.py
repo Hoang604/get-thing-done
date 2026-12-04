@@ -289,9 +289,11 @@ class TestSkillUsageTracker(unittest.TestCase):
             / "hooks.json"
         )
         hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
-        tracker_cfg = hooks_cfg["skill-usage-tracker"]
-        self.assertIn("PreInvocation", tracker_cfg)
-        self.assertIn("PostToolUse", tracker_cfg)
+        gtd_cfg = hooks_cfg["gtd-hooks"]
+        self.assertIn("PreInvocation", gtd_cfg)
+        self.assertIn("PostToolUse", gtd_cfg)
+        self.assertIn("hook_dispatcher.py", str(gtd_cfg["PreInvocation"]))
+        self.assertIn("hook_dispatcher.py", str(gtd_cfg["PostToolUse"]))
 
 
 if __name__ == "__main__":

@@ -41,127 +41,57 @@
       }
     ]
   },
-  "compact-threshold-tracker": {
+  "gtd-hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py session_start",
+        "timeout": 10
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/compact_threshold_tracker.py",
+        "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py pre_invocation",
         "timeout": 10
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/compact_threshold_tracker.py",
+        "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py post_invocation",
         "timeout": 10
       }
     ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/compact_threshold_tracker.py",
-        "timeout": 10
-      }
-    ]
-  },
-  "worktree-isolation-guard": {
     "PreToolUse": [
       {
         "matcher": "read_file|edit_file|write_file|run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/worktree_isolation_guard.py pre",
-            "timeout": 5
+            "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py pre_tool_use",
+            "timeout": 10
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "read_file|run_command",
+        "matcher": "read_file|edit_file|write_file|run_command",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/worktree_isolation_guard.py post",
-            "timeout": 5
+            "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py post_tool_use",
+            "timeout": 10
           }
         ]
-      }
-    ]
-  },
-  "read-file-guard": {
-    "PreToolUse": [
-      {
-        "matcher": "read_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/read_file_guard.py pre",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "read_file|edit_file|write_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/read_file_guard.py post",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "run-command-wait": {
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/run_command_wait_hook.py",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "context-budget-guard": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/context_budget_guard.py",
-        "timeout": 10
-      }
-    ],
-    "PostInvocation": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/context_budget_guard.py post_invocation",
-        "timeout": 10
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/context_budget_guard.py stop",
+        "command": "python3 ~/.gemini/config/scripts/hook_dispatcher.py stop",
         "timeout": 10
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "read_file|run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/context_budget_guard.py",
-            "timeout": 10
-          }
-        ]
       }
     ]
   },
@@ -183,64 +113,6 @@
           {
             "type": "command",
             "command": "python3 ~/.gemini/config/scripts/conditional_tool_guard.py",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  },
-  "skill-usage-tracker": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/skill_usage_tracker.py pre_invocation",
-        "timeout": 5
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "read_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/skill_usage_tracker.py post_tool_use",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "loop-hook": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/loop_hook.py pre_invocation",
-        "timeout": 5
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/loop_hook.py stop",
-        "timeout": 5
-      }
-    ]
-  },
-  "decision-harvester": {
-    "PreInvocation": [
-      {
-        "type": "command",
-        "command": "python3 ~/.gemini/config/scripts/decision_harvester_hook.py",
-        "timeout": 10
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "write_file|edit_file|run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ~/.gemini/config/scripts/decision_harvester_hook.py",
             "timeout": 10
           }
         ]

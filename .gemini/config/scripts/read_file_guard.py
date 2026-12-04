@@ -100,6 +100,7 @@ class _TrackedRange:
 class _TrackedFileEntry:
     fingerprint: _FileFingerprint
     ranges: list[_TrackedRange]
+    last_seen_step: int = 0
 
 
 @dataclass
@@ -341,15 +342,20 @@ def _prune_state_from_step(state: _GuardState, cutoff_step: int) -> bool:
     pruned: bool = False
     for path_key in list(state.files.keys()):
         entry: _TrackedFileEntry = state.files[path_key]
-        kept: list[_TrackedRange] = [
-            item for item in entry.ranges if item.step_index < cutoff_step
-        ]
-        if len(kept) != len(entry.ranges):
+        if entry.ranges:
+            kept: list[_TrackedRange] = [
+                item for item in entry.ranges if item.step_index < cutoff_step
+            ]
+            if len(kept) != len(entry.ranges):
+                pruned = True
+                if kept:
+                    entry.ranges = kept
+                    entry.last_seen_step = max(item.step_index for item in kept)
+                else:
+                    del state.files[path_key]
+        elif entry.last_seen_step >= cutoff_step:
+            del state.files[path_key]
             pruned = True
-            if kept:
-                entry.ranges = kept
-            else:
-                del state.files[path_key]
     for path_key in list(state.unblocked_files.keys()):
         if state.unblocked_files[path_key] >= cutoff_step:
             del state.unblocked_files[path_key]
@@ -454,10 +460,26 @@ def _load_guard_state(state_dir: Path, clean_conv_id: str) -> _GuardState:
                         parsed_ranges.append(
                             _TrackedRange(start=s_val, end=e_val, step_index=si_val)
                         )
+            last_seen_raw: int | None = _parse_non_negative_int(
+                entry_obj.get("last_seen_step")
+            )
             if parsed_ranges:
+                merged_ranges: list[_TrackedRange] = _merge_tracked_ranges(parsed_ranges)
+                step_anchor: int = (
+                    last_seen_raw
+                    if last_seen_raw is not None
+                    else max(r.step_index for r in merged_ranges)
+                )
                 files[path_key] = _TrackedFileEntry(
                     fingerprint=_FileFingerprint(mtime_val, size_val, sha_val),
-                    ranges=_merge_tracked_ranges(parsed_ranges),
+                    ranges=merged_ranges,
+                    last_seen_step=step_anchor,
+                )
+            elif last_seen_raw is not None:
+                files[path_key] = _TrackedFileEntry(
+                    fingerprint=_FileFingerprint(mtime_val, size_val, sha_val),
+                    ranges=[],
+                    last_seen_step=last_seen_raw,
                 )
 
     unblocked: dict[str, int] = {}
@@ -494,6 +516,7 @@ def _save_guard_state(
                 "size": entry.fingerprint.size,
                 "sha256": entry.fingerprint.sha256,
                 "ranges": [[r.start, r.end, r.step_index] for r in entry.ranges],
+                "last_seen_step": entry.last_seen_step,
             }
         payload: dict[str, object] = {
             "compaction_count": state.compaction_count,
@@ -521,46 +544,70 @@ def _sync_transcript_state(
     clean_conv_id: str,
     transcript_path: str,
     compact_state_dir: Path,
+    active_view: TranscriptActiveView | None = None,
+    compact_compactions: int | None = None,
 ) -> bool:
     dirty: bool = False
-    compact_state_count: int = load_conversation_state(
-        compact_state_dir, clean_conv_id
-    ).compaction_count
+    compact_state_count: int = (
+        compact_compactions
+        if compact_compactions is not None
+        else load_conversation_state(compact_state_dir, clean_conv_id).compaction_count
+    )
 
     transcript_compactions: int = state.transcript_compactions
-    t_file: Path | None = resolve_transcript_file(transcript_path, prefer_full=False)
+    t_file: Path | None = resolve_transcript_file(transcript_path, prefer_full=True)
+    st: os.stat_result | None = None
     if t_file is not None:
-        st: os.stat_result | None = None
         try:
             st = t_file.stat()
         except OSError:
             st = None
-        if st is not None and (
-            st.st_mtime_ns != state.transcript_mtime_ns
-            or st.st_size != state.transcript_size
-        ):
-            view: TranscriptActiveView = load_active_transcript_view(
-                t_file, since_line=state.transcript_scanned_lines
-            )
-            if view.min_rewind_target is not None:
-                _prune_state_from_step(state, view.min_rewind_target)
-            elif view.total_lines < state.transcript_scanned_lines:
-                if view.last_active_step_index is not None:
-                    _prune_state_from_step(state, view.last_active_step_index + 1)
-                else:
-                    state.files.clear()
-                    state.unblocked_files.clear()
 
-            transcript_compactions = _count_active_compactions(view.steps)
+    view_to_apply: TranscriptActiveView | None = None
+    if active_view is not None:
+        rewind_after: int | None = active_view.min_rewind_after(
+            state.transcript_scanned_lines
+        )
+        if (
+            st is None
+            or st.st_mtime_ns != state.transcript_mtime_ns
+            or st.st_size != state.transcript_size
+            or active_view.total_lines != state.transcript_scanned_lines
+            or rewind_after is not None
+        ):
+            view_to_apply = active_view
+    elif t_file is not None and st is not None and (
+        st.st_mtime_ns != state.transcript_mtime_ns
+        or st.st_size != state.transcript_size
+    ):
+        view_to_apply = load_active_transcript_view(
+            t_file, since_line=state.transcript_scanned_lines
+        )
+
+    if view_to_apply is not None:
+        rewind_cutoff: int | None = view_to_apply.min_rewind_after(
+            state.transcript_scanned_lines
+        )
+        if rewind_cutoff is not None:
+            _prune_state_from_step(state, rewind_cutoff)
+        elif view_to_apply.total_lines < state.transcript_scanned_lines:
+            if view_to_apply.last_active_step_index is not None:
+                _prune_state_from_step(state, view_to_apply.last_active_step_index + 1)
+            else:
+                state.files.clear()
+                state.unblocked_files.clear()
+
+        transcript_compactions = _count_active_compactions(view_to_apply.steps)
+        if st is not None:
             state.transcript_mtime_ns = st.st_mtime_ns
             state.transcript_size = st.st_size
-            state.transcript_compactions = transcript_compactions
-            state.transcript_scanned_lines = view.total_lines
-            state.last_transcript_step_index = view.last_active_step_index
-            state.last_transcript_step_is_tool = bool(
-                view.steps and view.steps[-1].step.get("type") == "GENERIC"
-            )
-            dirty = True
+        state.transcript_compactions = transcript_compactions
+        state.transcript_scanned_lines = view_to_apply.total_lines
+        state.last_transcript_step_index = view_to_apply.last_active_step_index
+        state.last_transcript_step_is_tool = bool(
+            view_to_apply.steps and view_to_apply.steps[-1].step.get("type") == "GENERIC"
+        )
+        dirty = True
 
     effective_compactions: int = max(compact_state_count, transcript_compactions)
     if effective_compactions != state.compaction_count:
@@ -588,9 +635,15 @@ def evaluate_pre_tool_use(
     payload: dict[str, object],
     state_dir: Path = DEFAULT_STATE_DIR,
     compact_state_dir: Path = COMPACT_STATE_DIR,
+    active_view: TranscriptActiveView | None = None,
+    compact_compactions: int | None = None,
 ) -> dict[str, object]:
     tool_call_obj: object = payload.get("toolCall")
-    if not isinstance(tool_call_obj, dict) or tool_call_obj.get("name") != "read_file":
+    if not isinstance(tool_call_obj, dict):
+        return {"decision": "allow"}
+    tool_name_obj: object = tool_call_obj.get("name")
+    tool_name: str = tool_name_obj if isinstance(tool_name_obj, str) else ""
+    if tool_name not in ("read_file", "edit_file", "write_file"):
         return {"decision": "allow"}
 
     args_obj: object = tool_call_obj.get("args")
@@ -602,6 +655,58 @@ def evaluate_pre_tool_use(
         return {"decision": "allow"}
 
     target: Path = _resolve_target_path(path_obj, payload)
+
+    if tool_name in ("edit_file", "write_file"):
+        if tool_name == "write_file" and args_obj.get("Append") is True:
+            return {"decision": "allow"}
+        conv_id_mut: object = payload.get("conversationId")
+        if not isinstance(conv_id_mut, str) or not conv_id_mut.strip():
+            return {"decision": "allow"}
+        clean_conv_mut: str = sanitize_id(conv_id_mut)
+        transcript_mut_obj: object = payload.get("transcriptPath")
+        transcript_mut: str = (
+            transcript_mut_obj if isinstance(transcript_mut_obj, str) else ""
+        )
+        mut_snapshot: _TextSnapshot | None = _read_text_snapshot(target)
+        if mut_snapshot is None:
+            return {"decision": "allow"}
+        mut_path_key: str = str(target)
+        with conversation_state_lock(state_dir, clean_conv_mut):
+            state_mut: _GuardState = _load_guard_state(state_dir, clean_conv_mut)
+            dirty_mut: bool = _sync_transcript_state(
+                state_mut,
+                clean_conv_mut,
+                transcript_mut,
+                compact_state_dir,
+                active_view=active_view,
+                compact_compactions=compact_compactions,
+            )
+            entry_mut: _TrackedFileEntry | None = state_mut.files.get(mut_path_key)
+            if entry_mut is None:
+                if dirty_mut:
+                    _save_guard_state(state_dir, clean_conv_mut, state_mut)
+                if tool_name == "write_file":
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Blocked: read {target} before overwriting existing file "
+                            "in this context window."
+                        ),
+                    }
+                return {"decision": "allow"}
+            if entry_mut.fingerprint != mut_snapshot.fingerprint:
+                if dirty_mut:
+                    _save_guard_state(state_dir, clean_conv_mut, state_mut)
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"Blocked: {target} changed on disk since last read/edit. "
+                        "Re-read before modifying."
+                    ),
+                }
+            if dirty_mut:
+                _save_guard_state(state_dir, clean_conv_mut, state_mut)
+            return {"decision": "allow"}
 
     spill_decision: dict[str, object] | None = _check_json_spill(target, args_obj)
     if spill_decision is not None:
@@ -639,7 +744,12 @@ def evaluate_pre_tool_use(
     with conversation_state_lock(state_dir, clean_conv_id):
         state: _GuardState = _load_guard_state(state_dir, clean_conv_id)
         dirty: bool = _sync_transcript_state(
-            state, clean_conv_id, transcript_path, compact_state_dir
+            state,
+            clean_conv_id,
+            transcript_path,
+            compact_state_dir,
+            active_view=active_view,
+            compact_compactions=compact_compactions,
         )
 
         if path_key in state.unblocked_files:
@@ -691,6 +801,8 @@ def evaluate_post_tool_use(
     payload: dict[str, object],
     state_dir: Path = DEFAULT_STATE_DIR,
     compact_state_dir: Path = COMPACT_STATE_DIR,
+    active_view: TranscriptActiveView | None = None,
+    compact_compactions: int | None = None,
 ) -> dict[str, object]:
     conv_id_obj: object = payload.get("conversationId")
     if not isinstance(conv_id_obj, str) or not conv_id_obj.strip():
@@ -724,18 +836,38 @@ def evaluate_post_tool_use(
     with conversation_state_lock(state_dir, clean_conv_id):
         state: _GuardState = _load_guard_state(state_dir, clean_conv_id)
         dirty: bool = _sync_transcript_state(
-            state, clean_conv_id, transcript_path, compact_state_dir
+            state,
+            clean_conv_id,
+            transcript_path,
+            compact_state_dir,
+            active_view=active_view,
+            compact_compactions=compact_compactions,
         )
         recorded_step_idx: int = _resolve_recorded_step_index(payload, state)
 
         if tool_name in ("edit_file", "write_file"):
-            if path_key in state.files:
-                del state.files[path_key]
-                dirty = True
-            if tool_name == "edit_file" and has_error:
-                prev_unblock: int | None = state.unblocked_files.get(path_key)
-                if prev_unblock is None or recorded_step_idx < prev_unblock:
-                    state.unblocked_files[path_key] = recorded_step_idx
+            if has_error:
+                if path_key in state.files:
+                    del state.files[path_key]
+                    dirty = True
+                if tool_name == "edit_file":
+                    prev_unblock: int | None = state.unblocked_files.get(path_key)
+                    if prev_unblock is None or recorded_step_idx < prev_unblock:
+                        state.unblocked_files[path_key] = recorded_step_idx
+                        dirty = True
+            else:
+                # Refresh on-disk fingerprint with empty read ranges so re-reads stay allowed
+                # while follow-up edits succeed and external modifications are caught.
+                post_snapshot: _TextSnapshot | None = _read_text_snapshot(target)
+                if post_snapshot is not None:
+                    state.files[path_key] = _TrackedFileEntry(
+                        fingerprint=post_snapshot.fingerprint,
+                        ranges=[],
+                        last_seen_step=recorded_step_idx,
+                    )
+                    dirty = True
+                elif path_key in state.files:
+                    del state.files[path_key]
                     dirty = True
             if dirty:
                 _save_guard_state(state_dir, clean_conv_id, state)
@@ -752,15 +884,19 @@ def evaluate_post_tool_use(
                 _save_guard_state(state_dir, clean_conv_id, state)
             return {}
 
-        if path_key in state.unblocked_files:
-            if dirty:
-                _save_guard_state(state_dir, clean_conv_id, state)
-            return {}
-
         snapshot: _TextSnapshot | None = _read_text_snapshot(target)
         if snapshot is None:
             if dirty:
                 _save_guard_state(state_dir, clean_conv_id, state)
+            return {}
+
+        if path_key in state.unblocked_files:
+            state.files[path_key] = _TrackedFileEntry(
+                fingerprint=snapshot.fingerprint,
+                ranges=[],
+                last_seen_step=recorded_step_idx,
+            )
+            _save_guard_state(state_dir, clean_conv_id, state)
             return {}
 
         returned_range: tuple[int, int] | None = _compute_returned_range(
@@ -789,6 +925,7 @@ def evaluate_post_tool_use(
         state.files[path_key] = _TrackedFileEntry(
             fingerprint=snapshot.fingerprint,
             ranges=merged,
+            last_seen_step=recorded_step_idx,
         )
         _save_guard_state(state_dir, clean_conv_id, state)
         return {}

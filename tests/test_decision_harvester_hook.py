@@ -419,7 +419,12 @@ prompt:
             },
         )
 
-    def test_sync_decisions_index_target_priority_and_live_updates(self) -> None:
+    def test_sync_decisions_index_target_priority_and_cold_prefix_only_updates(self) -> None:
+        from decision_harvester_hook import (
+            evaluate_session_start,
+            render_existing_decisions_summary,
+        )
+
         self._write_config("enabled: true\nevery_n_messages: 5\n")
         decisions_dir: Path = self.workspace / ".gtd" / "decisions"
         decisions_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +436,7 @@ prompt:
             encoding="utf-8",
         )
 
-        # Case 1: Neither GEMINI.md nor AGENTS.md exists -> creates GEMINI.md
+        # Case 1: PostToolUse mid-session does NOT create or mutate GEMINI.md
         payload: dict[str, object] = {
             "conversationId": self.conv_id,
             "toolCall": {
@@ -445,6 +450,14 @@ prompt:
             state_dir=self.state_dir,
         )
         gemini_md: Path = self.workspace / "GEMINI.md"
+        self.assertFalse(gemini_md.is_file())
+
+        # Case 2: SessionStart syncs GEMINI.md on cold new-session prefix
+        evaluate_session_start(
+            conv_id="conv-fresh-session",
+            workspace_root=self.workspace,
+            state_dir=self.state_dir,
+        )
         self.assertTrue(gemini_md.is_file())
         content_1: str = gemini_md.read_text(encoding="utf-8")
         entries_1 = collect_decision_entries(self.workspace)
@@ -456,7 +469,7 @@ prompt:
         self.assertLess(auth_line.index(auth_when), auth_line.index(auth_link))
         self.assertIn(MANAGED_BLOCK_END, content_1)
 
-        # Case 2: If GEMINI.md does not exist but AGENTS.md exists -> updates AGENTS.md
+        # Case 3: If GEMINI.md does not exist but AGENTS.md exists -> updates AGENTS.md
         gemini_md.unlink()
         agents_md: Path = self.workspace / "AGENTS.md"
         agents_md.write_text("# Existing Agents Rules\n", encoding="utf-8")
@@ -476,12 +489,33 @@ prompt:
             agents_content,
         )
 
-        # Case 3: Manual edit of `when` in IDE is detected on next PreInvocation
+        # Case 4: Mid-session PreInvocation does NOT mutate AGENTS.md (preserves prompt cache);
+        # post-compaction PreInvocation DOES sync the updated `when`
+        self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "msg 1"})
+        evaluate_pre_invocation(
+            conv_id=self.conv_id,
+            transcript_path=str(self.transcript_file),
+            workspace_root=self.workspace,
+            state_dir=self.state_dir,
+        )
         billing_when_updated: str = "touching invoice or tax calculation"
         billing_file.write_text(
             f'---\nwhen: "{billing_when_updated}"\n---\n\n## Confirmed\n- Store amounts in integer cents.\n',
             encoding="utf-8",
         )
+        self._append_step({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "msg 2"})
+        evaluate_pre_invocation(
+            conv_id=self.conv_id,
+            transcript_path=str(self.transcript_file),
+            workspace_root=self.workspace,
+            state_dir=self.state_dir,
+        )
+        mid_session_agents: str = agents_md.read_text(encoding="utf-8")
+        self.assertIn(billing_when, mid_session_agents)
+        self.assertNotIn(billing_when_updated, mid_session_agents)
+
+        # Compaction occurs -> next PreInvocation is cold prefix -> syncs AGENTS.md
+        self._append_step({"type": "CHECKPOINT", "content": "compacted"})
         evaluate_pre_invocation(
             conv_id=self.conv_id,
             transcript_path=str(self.transcript_file),
@@ -492,7 +526,19 @@ prompt:
         self.assertIn(billing_when_updated, updated_agents_content)
         self.assertNotIn(f"{billing_when},", updated_agents_content)
 
-        # Case 4: Removing all valid decision files removes the managed block cleanly
+        # Case 5: Relative age appears in prompt summary for files >= 1d old, never in managed block
+        stale_now: float = billing_file.stat().st_mtime + (34 * 86400 + 3600)
+        aged_entries = collect_decision_entries(self.workspace, now_ts=stale_now)
+        summary_text: str = render_existing_decisions_summary(aged_entries)
+        managed_text: str = render_managed_decisions_block(aged_entries)
+        self.assertIn("(updated 34d ago)", summary_text)
+        self.assertNotIn("34d ago", managed_text)
+
+        fresh_now: float = billing_file.stat().st_mtime + 3600
+        fresh_entries = collect_decision_entries(self.workspace, now_ts=fresh_now)
+        self.assertNotIn("updated", render_existing_decisions_summary(fresh_entries))
+
+        # Case 6: Removing all valid decision files removes the managed block cleanly
         auth_file.unlink()
         billing_file.unlink()
         sync_decisions_index(self.workspace)
