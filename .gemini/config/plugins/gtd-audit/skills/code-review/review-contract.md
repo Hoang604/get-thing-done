@@ -98,21 +98,15 @@ Subagent reports number findings `S-1, S-2, ...` (`security-reviewer`) or `A-1, 
 
 ### Coordinator Main Report Anchor
 
-The coordinator's main report numbers every finding sequentially (`1, 2, ...`) in a single `Findings Index`, writes full finding entries **only** for `MERGE`, `CONFLICT`, and confirmed cross-lens/cross-slice chains, and links untouched `KEEP` findings directly to their exact lines in the subagent reports:
+The coordinator's main report writes full finding entries **only** for `MERGE`, `CONFLICT`, and confirmed cross-lens/cross-slice chains numbered sequentially (`1, 2, ...`) by severity (`Critical` → `Major` → `Minor`); `KEEP` findings stay solely in their subagent reports under their original IDs (`S-k` / `A-k`, prefixed by slice when `K > 1`) and are never listed in the main report:
 
 ```markdown
 ### Code Review Report
 
 **What this scope does & assumed load:** <Two or three sentences explaining what the reviewed code does and the load assumed from the repository.>
 
-#### Findings Index
-| # | Severity | Class | Finding | Location | Detail |
-|---|---|---|---|---|---|
-| 1 | Critical | `ARCHITECTURAL` | Unauthenticated unbounded body & missing auth ordering | [export.py:L14-29](file:///abs/path/billing/export.py#L14-L29) | Merged below (`#1`) |
-| 2 | Critical | `LOCAL` | Orders close on the wrong calendar day | [close_day.py:L40-52](file:///abs/path/billing/close_day.py#L40-L52) | [architecture_perf_review_report.md:L7-14](file:///abs/path/architecture_perf_review_report.md#L7-L14) |
-
 #### Merged & Reconciled Findings
-<!-- Write full finding entries (using the Subagent Report Anchor entry shape above) ONLY for MERGE, CONFLICT, and confirmed cross-lens/cross-slice chains. Omit this section when none exist. -->
+<!-- Write full finding entries (using the Subagent Report Anchor entry shape above) ONLY for MERGE, CONFLICT, and confirmed cross-lens/cross-slice chains, numbered 1, 2, ... by severity. Omit this section when none exist. -->
 
 > [!CAUTION]
 > **1. Unauthenticated unbounded body & missing auth ordering** ([export.py:L14-29](file:///abs/path/billing/export.py#L14-L29))
@@ -124,8 +118,8 @@ The coordinator's main report numbers every finding sequentially (`1, 2, ...`) i
 > - **If we skip it:** ...
 
 #### Subagent Reports
-- **Security**: [security_review_report.md](file:///abs/path/security_review_report.md) (`COMPLETE`)
-- **Architecture & Perf**: [architecture_perf_review_report.md](file:///abs/path/architecture_perf_review_report.md) (`COMPLETE`)
+- **Security**: [security_review_report.md](file:///abs/path/security_review_report.md) (`COMPLETE` — `0 Critical, 1 Major, 2 Minor` `KEEP`)
+- **Architecture & Perf**: [architecture_perf_review_report.md](file:///abs/path/architecture_perf_review_report.md) (`COMPLETE` — `1 Critical, 0 Major, 1 Minor` `KEEP`)
 
 #### Open Questions
 <!-- Deduplicated union across all subagent reports. Omit when none exist. -->
@@ -134,8 +128,8 @@ The coordinator's main report numbers every finding sequentially (`1, 2, ...`) i
   - If multiple worker processes run concurrently: two workers can process the same webhook batch twice.
 
 #### Summary
-- **Verdict:** <Healthy. Ship. | Fix 1 and 2 first.>
-- **Counts:** `<C> Critical, <M> Major, <m> Minor — <L> LOCAL, <A> ARCHITECTURAL`
+- **Verdict:** <Healthy. Ship. | Fix #1 and A-1 first.>
+- **Counts:** `<C> Critical, <M> Major, <m> Minor — <L> LOCAL, <A> ARCHITECTURAL` <!-- Total unique findings across all KEEP and reconciled entries. -->
 - **Lean:** `-<N> lines, -<M> dependencies possible.` <!-- Omit when no findings delete code or dependencies. -->
 - **Not checked:** <Paths or runtime checks not read or executed with missing lens `(security | architecture-perf | both)` and remaining risk. | None (full scope read).>
 ```
