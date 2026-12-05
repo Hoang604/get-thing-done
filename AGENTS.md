@@ -26,3 +26,6 @@
 ## 5. Cài đặt và Phân phối (Installation)
 - Sử dụng script `./install.sh` để cài đặt toàn bộ GTD framework (skills, scripts, subagents, hooks, statusline) vào môi trường máy tính (`~/.gemini/` và `~/.agents/`).
 
+## 6. Đọc File Markdown (Markdown Reading)
+- **When** cần đọc hoặc kiểm tra một file `.md`, luôn dùng `read_file` đọc toàn bộ (full) file ngay; **tuyệt đối không** dùng `rg` để tìm hay trích đoạn trong file `.md`.
+
