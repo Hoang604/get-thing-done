@@ -8,12 +8,10 @@ import csv
 import io
 import json
 import math
-import os
 import re
 import sqlite3
 import statistics
 import sys
-import tempfile
 import time
 from collections import deque
 from dataclasses import asdict, dataclass
@@ -23,17 +21,6 @@ from typing import Callable, Sequence
 
 DEFAULT_DB_PATH: Path = Path.home() / ".gemini" / "quota_trace.sqlite3"
 DEFAULT_BRAIN_DIR: Path = Path.home() / ".gemini" / "antigravity-cli" / "brain"
-DEFAULT_CACHE_TTL_PATH: Path = Path(
-    os.environ.get("AGY_CACHE_TTL_FILE", "/tmp/agy_cache_ttl.json")
-)
-DEFAULT_REQ_TS_DIR: Path = Path(os.environ.get("AGY_REQ_TS_DIR", "/tmp"))
-TTL_MIN_PREV_TOKENS: int = 10_000
-TTL_COMPACTION_DROP_RATIO: float = 0.70
-TTL_HIT_RATIO_THRESHOLD: float = 0.50
-TTL_MISS_RATIO_THRESHOLD: float = 0.20
-TTL_NON_TTL_BREAK_MAX_SEC: float = 30.0
-TTL_MAX_GAP_SEC: float = 86_400.0
-TTL_DEFAULT_WINDOW_DAYS: int = 14
 GEMINI_BUCKETS: tuple[str, str] = ("gemini-5h", "gemini-weekly")
 FRACTION_EPSILON: float = 1e-9
 RESET_TIME_JITTER_SECONDS: float = 120.0
@@ -144,23 +131,6 @@ class IngestPayload:
     # Absent when current_usage is not populated in the statusline tick.
     usage: TokenUsage | None
     quotas: tuple[QuotaReading, ...]
-    # Absent when pre_invocation did not record a request start timestamp.
-    req_start_ts: float | None = None
-
-
-@dataclass(frozen=True)
-class CacheTtlEstimate:
-    model_family: str
-    status: str  # "converged" | "bounded" | "lower_bound" | "insufficient"
-    # Point estimate in seconds when status == "converged"; None otherwise.
-    est_sec: int | None
-    # Highest reliable hit gap (p95 when hit_count >= 5, else max) in seconds; None when hit_count == 0.
-    low_sec: int | None
-    # Lowest reliable miss gap (p05 when miss_count >= 5, else min) in seconds; None when miss_count == 0.
-    high_sec: int | None
-    hit_count: int
-    miss_count: int
-    non_ttl_breaks: int
 
 
 @dataclass(frozen=True)
@@ -561,18 +531,6 @@ def parse_ingest_payload(raw_obj: object, now_ts: float | None = None) -> Ingest
                 )
             )
 
-    raw_req_ts: object = raw_obj.get("req_start_ts")
-    req_start_ts: float | None = None
-    if (
-        isinstance(raw_req_ts, (int, float))
-        and not isinstance(raw_req_ts, bool)
-        and math.isfinite(float(raw_req_ts))
-        and 0.0 < float(raw_req_ts) <= ts
-    ):
-        req_start_ts = float(raw_req_ts)
-    else:
-        req_start_ts = _read_req_start_ts(conversation_id, ts)
-
     return IngestPayload(
         ts=ts,
         email=email,
@@ -585,26 +543,7 @@ def parse_ingest_payload(raw_obj: object, now_ts: float | None = None) -> Ingest
         running_subagents=running_subagents,
         usage=usage,
         quotas=tuple(quotas),
-        req_start_ts=req_start_ts,
     )
-
-
-def _read_req_start_ts(
-    conversation_id: str,
-    resp_ts: float,
-    req_ts_dir: Path = DEFAULT_REQ_TS_DIR,
-) -> float | None:
-    clean_id: str = re.sub(r"[^a-zA-Z0-9_-]", "_", conversation_id) or "default"
-    req_file: Path = req_ts_dir / f"agy_req_ts_{clean_id}"
-    if not req_file.is_file():
-        return None
-    try:
-        val: float = float(req_file.read_text(encoding="utf-8", errors="ignore").strip())
-    except (OSError, ValueError):
-        return None
-    if math.isfinite(val) and 0.0 < val <= resp_ts:
-        return val
-    return None
 
 
 def _connect_db(db_path: Path) -> sqlite3.Connection:
@@ -630,8 +569,7 @@ def _connect_db(db_path: Path) -> sqlite3.Connection:
             output_tokens INTEGER NOT NULL,
             exceeds_200k INTEGER NOT NULL,
             running_subagents INTEGER NOT NULL,
-            usage_sig TEXT NOT NULL,
-            req_start_ts REAL
+            usage_sig TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_usage_email_ts
             ON usage_steps(email, ts);
@@ -710,11 +648,6 @@ def _connect_db(db_path: Path) -> sqlite3.Connection:
             ON transcript_steps(email, ts);
         """
     )
-    usage_cols: set[str] = {
-        str(row["name"]) for row in conn.execute("PRAGMA table_info(usage_steps)")
-    }
-    if "req_start_ts" not in usage_cols:
-        conn.execute("ALTER TABLE usage_steps ADD COLUMN req_start_ts REAL")
     return conn
 
 
@@ -733,12 +666,9 @@ def _reset_time_changed(prev_rt: str | None, curr_rt: str | None) -> bool:
 def ingest_payload(
     payload: IngestPayload,
     db_path: Path = DEFAULT_DB_PATH,
-    *,
-    ttl_snapshot_path: Path | None = None,
 ) -> bool:
     """Persist new usage steps, quota changes, and subagent activity; return True if any row was inserted."""
     inserted: bool = False
-    usage_inserted: bool = False
     conn: sqlite3.Connection = _connect_db(db_path)
     try:
         with conn:
@@ -765,8 +695,8 @@ def ingest_payload(
                         ts, email, plan_tier, conversation_id, model_name,
                         model_family, effort, input_tokens, cache_read_tokens,
                         cache_create_tokens, output_tokens, exceeds_200k,
-                        running_subagents, usage_sig, req_start_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        running_subagents, usage_sig
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         payload.ts,
@@ -783,12 +713,10 @@ def ingest_payload(
                         1 if payload.exceeds_200k else 0,
                         payload.running_subagents,
                         payload.usage.usage_sig,
-                        payload.req_start_ts,
                     ),
                 )
                 new_sig = payload.usage.usage_sig
                 inserted = True
-                usage_inserted = True
 
             new_sub_ts: float = last_sub_ts
             if payload.running_subagents > 0 and (
@@ -895,250 +823,7 @@ def ingest_payload(
                     inserted = True
     finally:
         conn.close()
-    if usage_inserted and ttl_snapshot_path is not None:
-        try:
-            estimates: dict[str, CacheTtlEstimate] = estimate_cache_ttl_by_family(
-                db_path=db_path, now_ts=payload.ts
-            )
-            write_cache_ttl_snapshot(estimates, snapshot_path=ttl_snapshot_path)
-        except Exception:
-            pass
     return inserted
-
-
-def _optimal_ttl_threshold(hits: Sequence[float], misses: Sequence[float]) -> float:
-    """Return conservative 1D decision-stump threshold minimizing hit/miss errors."""
-    points: list[float] = sorted({*hits, *misses})
-    if len(points) == 1:
-        return points[0]
-    candidates: list[float] = [
-        (points[idx] + points[idx + 1]) / 2.0 for idx in range(len(points) - 1)
-    ]
-    best_t: float = candidates[0]
-    best_err: int = len(hits) + len(misses) + 1
-    for cand in candidates:
-        err: int = sum(1 for h in hits if h > cand) + sum(
-            1 for m in misses if m <= cand
-        )
-        # Strict '<' breaks ties toward the shorter, more conservative TTL.
-        if err < best_err:
-            best_err = err
-            best_t = cand
-    return best_t
-
-
-def _canonical_ttl_model(model_name: str, model_family: str) -> str:
-    pricing: ModelPricing | None = lookup_gemini_pricing(model_name)
-    if pricing is not None:
-        return pricing.canonical_name
-    cleaned: str = re.sub(
-        r"\s*\((?:low|medium|high|xhigh)\)\s*$",
-        "",
-        model_name.strip(),
-        flags=re.IGNORECASE,
-    )
-    return cleaned or model_family or "Unknown"
-
-
-def estimate_cache_ttl_by_family(
-    db_path: Path = DEFAULT_DB_PATH,
-    *,
-    now_ts: float | None = None,
-    window_days: int = TTL_DEFAULT_WINDOW_DAYS,
-) -> dict[str, CacheTtlEstimate]:
-    """Estimate per-model-family cache TTL from consecutive same-conversation,
-    same-model usage_steps pairs within window_days. Filters prev_total < 10_000,
-    compaction drops (cur_total < 0.7 * prev_total), ambiguous hit ratios [0.20, 0.50),
-    and <30s non-TTL prefix breaks (counted separately in non_ttl_breaks)."""
-    if not db_path.is_file():
-        return {}
-
-    ref_ts: float = time.time() if now_ts is None else now_ts
-    cutoff_ts: float = ref_ts - max(1, window_days) * 86_400.0
-
-    conn: sqlite3.Connection = _connect_db(db_path)
-    try:
-        rows: list[sqlite3.Row] = conn.execute(
-            """
-            SELECT conversation_id, ts, req_start_ts, model_name, model_family,
-                   input_tokens, cache_read_tokens, cache_create_tokens
-            FROM usage_steps
-            WHERE ts >= ?
-            ORDER BY conversation_id ASC, ts ASC, id ASC
-            """,
-            (cutoff_ts,),
-        ).fetchall()
-    finally:
-        conn.close()
-
-    hits_by_family: dict[str, list[float]] = {}
-    misses_by_family: dict[str, list[float]] = {}
-    breaks_by_family: dict[str, int] = {}
-    families: set[str] = set()
-
-    prev_row: sqlite3.Row | None = None
-    for row in rows:
-        if prev_row is not None and (
-            str(prev_row["conversation_id"]) == str(row["conversation_id"])
-            and str(prev_row["model_name"]) == str(row["model_name"])
-        ):
-            prev_total: int = (
-                int(prev_row["input_tokens"])
-                + int(prev_row["cache_read_tokens"])
-                + int(prev_row["cache_create_tokens"])
-            )
-            cur_in: int = int(row["input_tokens"])
-            cur_cr: int = int(row["cache_read_tokens"])
-            cur_cc: int = int(row["cache_create_tokens"])
-            cur_total: int = cur_in + cur_cr + cur_cc
-            if (
-                prev_total >= TTL_MIN_PREV_TOKENS
-                and cur_total >= prev_total * TTL_COMPACTION_DROP_RATIO
-            ):
-                prev_ts: float = float(prev_row["ts"])
-                cur_ts: float = float(row["ts"])
-                raw_req: object = row["req_start_ts"]
-                eff_ts: float = (
-                    float(raw_req)
-                    if isinstance(raw_req, (int, float))
-                    and prev_ts < float(raw_req) <= cur_ts
-                    else cur_ts
-                )
-                dt: float = eff_ts - prev_ts
-                if 0.0 < dt <= TTL_MAX_GAP_SEC:
-                    family: str = _canonical_ttl_model(
-                        str(row["model_name"]), str(row["model_family"])
-                    )
-                    hit_ratio: float = cur_cr / float(prev_total)
-                    if hit_ratio >= TTL_HIT_RATIO_THRESHOLD:
-                        families.add(family)
-                        hits_by_family.setdefault(family, []).append(dt)
-                    elif hit_ratio < TTL_MISS_RATIO_THRESHOLD:
-                        families.add(family)
-                        if dt < TTL_NON_TTL_BREAK_MAX_SEC:
-                            breaks_by_family[family] = (
-                                breaks_by_family.get(family, 0) + 1
-                            )
-                        else:
-                            misses_by_family.setdefault(family, []).append(dt)
-        prev_row = row
-
-    estimates: dict[str, CacheTtlEstimate] = {}
-    for family in sorted(families):
-        h: list[float] = sorted(hits_by_family.get(family, ()))
-        m: list[float] = sorted(misses_by_family.get(family, ()))
-        non_ttl: int = breaks_by_family.get(family, 0)
-        low_sec: int | None = (
-            int(round(_percentile(h, 0.95)))
-            if len(h) >= 5
-            else (int(round(h[-1])) if h else None)
-        )
-        high_sec: int | None = (
-            int(round(_percentile(m, 0.05)))
-            if len(m) >= 5
-            else (int(round(m[0])) if m else None)
-        )
-
-        status: str
-        est_sec: int | None = None
-        if (
-            len(h) >= 5
-            and len(m) >= 3
-            and low_sec is not None
-            and high_sec is not None
-            and high_sec <= max(low_sec * 2.0, low_sec + 180)
-        ):
-            t_star: float = _optimal_ttl_threshold(h, m)
-            lo_bound: int = min(low_sec, high_sec)
-            hi_bound: int = max(low_sec, high_sec)
-            est_sec = max(lo_bound, min(hi_bound, int(round(t_star))))
-            status = "converged"
-        elif len(h) >= 1 and len(m) >= 1:
-            status = "bounded"
-        elif len(h) >= 3 and len(m) == 0 and low_sec is not None and low_sec >= 60:
-            status = "lower_bound"
-        else:
-            status = "insufficient"
-
-        estimates[family] = CacheTtlEstimate(
-            model_family=family,
-            status=status,
-            est_sec=est_sec,
-            low_sec=low_sec,
-            high_sec=high_sec,
-            hit_count=len(h),
-            miss_count=len(m),
-            non_ttl_breaks=non_ttl,
-        )
-    return estimates
-
-
-def write_cache_ttl_snapshot(
-    estimates: dict[str, CacheTtlEstimate],
-    snapshot_path: Path = DEFAULT_CACHE_TTL_PATH,
-) -> None:
-    """Atomically write per-family TTL estimates as JSON for statusline.sh."""
-    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, dict[str, object]] = {
-        family: asdict(est) for family, est in sorted(estimates.items())
-    }
-    serialized: str = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=snapshot_path.parent,
-            prefix=f".{snapshot_path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_fh:
-            tmp_path = Path(tmp_fh.name)
-            tmp_fh.write(serialized)
-        os.replace(tmp_path, snapshot_path)
-    except Exception:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
-
-
-def _fmt_ttl_seconds(sec: int | None) -> str:
-    if sec is None:
-        return "-"
-    if sec >= 3600:
-        return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
-    if sec >= 60:
-        return f"{round(sec / 60)}m"
-    return f"{sec}s"
-
-
-def render_ttl_report(estimates: dict[str, CacheTtlEstimate]) -> str:
-    """Render a human-readable table of per-family TTL estimates and non-TTL breaks."""
-    if not estimates:
-        return "No cache TTL samples available."
-    rows: list[list[str]] = []
-    for family in sorted(estimates):
-        est: CacheTtlEstimate = estimates[family]
-        rows.append(
-            [
-                family,
-                est.status,
-                _fmt_ttl_seconds(est.est_sec),
-                f"{_fmt_ttl_seconds(est.low_sec)}..{_fmt_ttl_seconds(est.high_sec)}",
-                str(est.hit_count),
-                str(est.miss_count),
-                str(est.non_ttl_breaks),
-            ]
-        )
-    return "\n".join(
-        _fmt_table(
-            ("Model Family", "Status", "Est TTL", "Low..High", "Hits", "Misses", "Non-TTL (<30s)"),
-            rows,
-        )
-    )
 
 
 def _extract_effort_from_model(model_name: str) -> str:
@@ -3198,7 +2883,6 @@ def _cmd_ingest(db_path: Path) -> int:
         ingest_payload(
             payload,
             db_path=db_path,
-            ttl_snapshot_path=DEFAULT_CACHE_TTL_PATH,
         )
     except Exception:
         # Passive background ingestion must never disrupt statusline rendering.
@@ -3215,8 +2899,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "command",
         nargs="?",
         default="report",
-        choices=("report", "sync", "ingest", "ttl", "clear"),
-        help="Subcommand: report (default), sync (import subagent transcripts), ingest (stdin JSON), ttl (estimated cache TTL), or clear (delete trace DB).",
+        choices=("report", "sync", "ingest", "clear"),
+        help="Subcommand: report (default), sync (import subagent transcripts), ingest (stdin JSON), or clear (delete trace DB).",
     )
     parser.add_argument(
         "--db",
@@ -3280,13 +2964,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "ingest":
         return _cmd_ingest(args.db)
-
-    if args.command == "ttl":
-        estimates: dict[str, CacheTtlEstimate] = estimate_cache_ttl_by_family(
-            db_path=args.db
-        )
-        print(render_ttl_report(estimates))
-        return 0
 
     if args.command == "clear":
         clear_trace_data(args.db)
