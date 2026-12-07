@@ -21,7 +21,6 @@ import decision_harvester_hook
 import loop_hook
 import read_file_guard
 import run_command_wait_hook
-import shell_command_guard
 import skill_usage_tracker
 import worktree_isolation_guard
 from compact_threshold_tracker import (
@@ -209,14 +208,6 @@ def dispatch_pre_tool_use(payload: dict[str, object]) -> dict[str, object]:
     if wt_res.get("decision") == "deny":
         return wt_res
 
-    # 2. Shell command guard blocks `&` and pure shell read/search bypasses.
-    if tool_name == "run_command":
-        shell_res: dict[str, object] = shell_command_guard.evaluate_shell_command_guard(
-            tool_call_obj
-        )
-        if shell_res.get("decision") == "deny":
-            return shell_res
-
     merged_overwrite: dict[str, object] = {}
     effective_tool_call: dict[str, object] = tool_call_obj
     transcript_path: str = _str_field(payload, "transcriptPath")
@@ -235,7 +226,7 @@ def dispatch_pre_tool_use(payload: dict[str, object]) -> dict[str, object]:
 
     preloaded: tuple[ConversationTokenState, ModelThresholdEntry] | None = None
 
-    # 3. Read/write/edit guard (dedup/trim on read_file, read-before-write & staleness on write/edit).
+    # 2. Read/write/edit guard (dedup/trim on read_file, read-before-write & staleness on write/edit).
     if tool_name in ("read_file", "edit_file", "write_file"):
         view_for_read: TranscriptActiveView | None = get_view()
         if tool_name == "read_file":
@@ -268,7 +259,7 @@ def dispatch_pre_tool_use(payload: dict[str, object]) -> dict[str, object]:
                     "args": {**orig_args, **rf_over},
                 }
 
-    # 4. Context budget guard (only syncs transcript when the call actually contributes tokens).
+    # 3. Context budget guard (only syncs transcript when the call actually contributes tokens).
     if tool_name in ("read_file", "run_command"):
         incoming: int | None = estimate_tool_call_tokens(effective_tool_call)
         if incoming is not None:
@@ -295,7 +286,7 @@ def dispatch_pre_tool_use(payload: dict[str, object]) -> dict[str, object]:
             if cb_res.get("decision") == "deny":
                 return cb_res
 
-    # 5. Run-command wait/timeout normalization.
+    # 4. Run-command wait/timeout normalization.
     if tool_name == "run_command":
         wait_res: dict[str, object] = run_command_wait_hook.evaluate_run_command_wait(
             effective_tool_call

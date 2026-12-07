@@ -78,7 +78,6 @@ chmod +x "$TARGET_DIR/config/scripts/skill_usage_tracker.py"
 chmod +x "$TARGET_DIR/config/scripts/loop_hook.py"
 chmod +x "$TARGET_DIR/config/scripts/decision_harvester_hook.py"
 chmod +x "$TARGET_DIR/config/scripts/worktree_isolation_guard.py"
-chmod +x "$TARGET_DIR/config/scripts/shell_command_guard.py"
 chmod +x "$TARGET_DIR/config/scripts/hook_dispatcher.py"
 chmod +x "$TARGET_DIR/config/scripts/quota_tracer.py"
 
@@ -131,7 +130,7 @@ with open(dst, "w", encoding="utf-8") as f:
 PYEOF
 fi
 
-rm -f "$TARGET_DIR/config/scripts/init-python-agent.sh" "$HOME/.local/bin/init-python-agent"
+rm -f "$TARGET_DIR/config/scripts/init-python-agent.sh" "$TARGET_DIR/config/scripts/shell_command_guard.py" "$HOME/.local/bin/init-python-agent"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$TARGET_DIR/config/scripts/init-gtd-agent.sh" "$HOME/.local/bin/init-gtd-agent"
 ln -sf "$TARGET_DIR/config/scripts/quota_tracer.py" "$HOME/.local/bin/quota-trace"

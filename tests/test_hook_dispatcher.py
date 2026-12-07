@@ -255,18 +255,6 @@ class TestHookDispatcher(unittest.TestCase):
             )
             self.assertEqual(trim_res, {"decision": "allow", "overwrite": {"StartLine": 91}})
 
-            # Pure shell read denied by shell_command_guard before wait normalization
-            cat_res = hook_dispatcher.dispatch_pre_tool_use(
-                {
-                    "conversationId": "conv-trim",
-                    "toolCall": {
-                        "name": "run_command",
-                        "args": {"CommandLine": f"cat {big_file}", "WaitMsBeforeAsync": 500},
-                    },
-                }
-            )
-            self.assertEqual(cat_res.get("decision"), "deny")
-
             # Allowed run_command gets WaitMsBeforeAsync + NotificationTimeoutSeconds overwritten
             ok_cmd = hook_dispatcher.dispatch_pre_tool_use(
                 {
