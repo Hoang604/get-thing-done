@@ -74,6 +74,11 @@ NON_TEXT_EXTENSIONS: frozenset[str] = frozenset(
         ".pb",
     }
 )
+ARTIFACT_APP_DIRS: tuple[str, ...] = (
+    "antigravity-cli",
+    "antigravity",
+    "antigravity-ide",
+)
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,55 @@ def _resolve_target_path(raw_path: str, payload: dict[str, object]) -> Path:
 def _is_spill_output_path(path_str: str) -> bool:
     normalized: str = path_str.replace("\\", "/")
     return bool(SPILL_OUTPUT_RE.search(normalized))
+
+
+def _artifact_roots(payload: dict[str, object]) -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    try:
+        home: Path = Path.home()
+    except RuntimeError:
+        pass
+    else:
+        for app_dir in ARTIFACT_APP_DIRS:
+            candidates.append(home / ".gemini" / app_dir / "brain")
+
+    transcript_obj: object = payload.get("transcriptPath")
+    if isinstance(transcript_obj, str) and transcript_obj.strip():
+        t_path: Path | None = None
+        try:
+            t_path = Path(os.path.expanduser(transcript_obj.strip())).resolve()
+        except OSError:
+            t_path = None
+        if (
+            t_path is not None
+            and len(t_path.parts) >= 5
+            and t_path.parent.name == "logs"
+            and t_path.parent.parent.name == ".system_generated"
+            and bool(t_path.parent.parent.parent.name)
+            and t_path.parent.parent.parent.parent.name == "brain"
+        ):
+            candidates.append(t_path.parent.parent.parent.parent)
+
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for root in candidates:
+        try:
+            canon: Path = root.resolve()
+        except OSError:
+            continue
+        if canon not in seen:
+            seen.add(canon)
+            resolved.append(canon)
+    return tuple(resolved)
+
+
+def _is_artifact_path(target: Path, payload: dict[str, object]) -> bool:
+    for root in _artifact_roots(payload):
+        if target.is_relative_to(root):
+            rel: Path = target.relative_to(root)
+            if len(rel.parts) >= 2 and ".system_generated" not in rel.parts:
+                return True
+    return False
 
 
 def _is_json_document(raw_text: str, size_bytes: int) -> bool:
@@ -655,6 +709,8 @@ def evaluate_pre_tool_use(
         return {"decision": "allow"}
 
     target: Path = _resolve_target_path(path_obj, payload)
+    if _is_artifact_path(target, payload):
+        return {"decision": "allow"}
 
     if tool_name in ("edit_file", "write_file"):
         if tool_name == "write_file" and args_obj.get("Append") is True:
@@ -825,6 +881,8 @@ def evaluate_post_tool_use(
         return {}
 
     target: Path = _resolve_target_path(path_obj, payload)
+    if _is_artifact_path(target, payload):
+        return {}
     path_key: str = str(target)
 
     error_obj: object = payload.get("error")

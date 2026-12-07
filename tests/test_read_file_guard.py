@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR: Path = Path(__file__).resolve().parent.parent / ".gemini" / "config" / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
@@ -698,6 +699,168 @@ class TestReadFileGuard(unittest.TestCase):
             self._pre({"Path": str(f_multi), "StartLine": 1, "EndLine": 40}, step_idx=7),
             {"decision": "allow"},
         )
+
+    def test_artifact_directory_bypasses_write_edit_and_read_guards_across_home_and_transcript_roots(
+        self,
+    ) -> None:
+        fake_home: Path = self.root / "fake_home"
+        cli_plan: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity-cli/brain/conv-a/implementation_plan.md", 20
+        )
+        ide_scratch: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity/brain/conv-a/scratch/note.md", 20
+        )
+        alt_ide_audit: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity-ide/brain/subagent-b/audit.md", 20
+        )
+
+        custom_transcript: Path = (
+            self.root
+            / "custom_appdata"
+            / "brain"
+            / "conv-custom"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        custom_transcript.parent.mkdir(parents=True, exist_ok=True)
+        custom_transcript.write_text("", encoding="utf-8")
+        custom_plan: Path = self._make_lines_file(
+            "custom_appdata/brain/conv-custom/implementation_plan.md", 20
+        )
+        custom_subagent: Path = self._make_lines_file(
+            "custom_appdata/brain/subagent-c/report.md", 20
+        )
+
+        cases: tuple[tuple[Path, Path | None], ...] = (
+            (cli_plan, None),
+            (ide_scratch, None),
+            (alt_ide_audit, None),
+            (custom_plan, custom_transcript),
+            (custom_subagent, custom_transcript),
+        )
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            for artifact_file, transcript in cases:
+                with self.subTest(artifact=str(artifact_file)):
+                    self.assertEqual(
+                        self._pre(
+                            {"Path": str(artifact_file), "Content": "v1\n", "Overwrite": True},
+                            tool_name="write_file",
+                            transcript=transcript,
+                        ),
+                        {"decision": "allow"},
+                    )
+                    self._post(
+                        {"Path": str(artifact_file), "StartLine": 1, "EndLine": 20},
+                        transcript=transcript,
+                    )
+                    self.assertEqual(
+                        self._pre(
+                            {"Path": str(artifact_file), "StartLine": 1, "EndLine": 20},
+                            transcript=transcript,
+                        ),
+                        {"decision": "allow"},
+                    )
+                    artifact_file.write_text("externally updated\n", encoding="utf-8")
+                    self.assertEqual(
+                        self._pre(
+                            {"Path": str(artifact_file)},
+                            tool_name="edit_file",
+                            transcript=transcript,
+                        ),
+                        {"decision": "allow"},
+                    )
+                    self.assertEqual(
+                        self._pre(
+                            {"Path": str(artifact_file), "Content": "v2\n", "Overwrite": True},
+                            tool_name="write_file",
+                            transcript=transcript,
+                        ),
+                        {"decision": "allow"},
+                    )
+
+        state_file: Path = self.state_dir / f"{self.conv_id}.json"
+        self.assertFalse(state_file.exists())
+
+    def test_artifact_bypass_still_guards_system_generated_traversals_symlinks_and_non_artifact_paths(
+        self,
+    ) -> None:
+        fake_home: Path = self.root / "fake_home"
+        brain_conv: Path = fake_home / ".gemini" / "antigravity-cli" / "brain" / "conv-1"
+
+        spill_json: Path = brain_conv / ".system_generated" / "steps" / "9" / "output.txt"
+        spill_json.parent.mkdir(parents=True, exist_ok=True)
+        spill_json.write_text(
+            json.dumps({"items": [{"msg": "v" * 200} for _ in range(80)]}),
+            encoding="utf-8",
+        )
+        sys_log_note: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/notes.txt",
+            15,
+        )
+        workspace_target: Path = self._make_lines_file("workspace/target.py", 15)
+        escape_symlink: Path = brain_conv / "escape.md"
+        escape_symlink.parent.mkdir(parents=True, exist_ok=True)
+        escape_symlink.symlink_to(workspace_target)
+
+        traversal_path: str = os.path.join(
+            str(brain_conv), "..", "..", "..", "..", "..", "workspace", "target.py"
+        )
+        prefix_collision: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity-cli/brain_backup/conv-1/plan.md", 15
+        )
+        direct_under_brain: Path = self._make_lines_file(
+            "fake_home/.gemini/antigravity-cli/brain/root_file.md", 15
+        )
+        fake_workspace_brain: Path = self._make_lines_file(
+            "workspace/.gemini/antigravity-cli/brain/conv-1/plan.md", 15
+        )
+        bad_shape_transcript: Path = (
+            self.root / "workspace" / "brain" / "conv-x" / "not_sys" / "logs" / "transcript.jsonl"
+        )
+        bad_shape_transcript.parent.mkdir(parents=True, exist_ok=True)
+        bad_shape_transcript.write_text("", encoding="utf-8")
+        bad_shape_target: Path = self._make_lines_file(
+            "workspace/brain/conv-x/plan.md", 15
+        )
+
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            self.assertEqual(
+                self._pre({"Path": str(spill_json)}).get("decision"),
+                "deny",
+            )
+            self.assertEqual(
+                self._pre(
+                    {"Path": str(sys_log_note), "Content": "x\n", "Overwrite": True},
+                    tool_name="write_file",
+                ).get("decision"),
+                "deny",
+            )
+            self._post({"Path": str(sys_log_note), "StartLine": 1, "EndLine": 15})
+            self.assertEqual(
+                self._pre({"Path": str(sys_log_note), "StartLine": 1, "EndLine": 15}).get(
+                    "decision"
+                ),
+                "deny",
+            )
+
+            for raw_target, transcript in (
+                (traversal_path, None),
+                (str(escape_symlink), None),
+                (str(prefix_collision), None),
+                (str(direct_under_brain), None),
+                (str(fake_workspace_brain), None),
+                (str(bad_shape_target), bad_shape_transcript),
+            ):
+                with self.subTest(target=raw_target):
+                    self.assertEqual(
+                        self._pre(
+                            {"Path": raw_target, "Content": "x\n", "Overwrite": True},
+                            tool_name="write_file",
+                            transcript=transcript,
+                        ).get("decision"),
+                        "deny",
+                    )
 
 
 if __name__ == "__main__":
