@@ -1,0 +1,45 @@
+{
+  "id": "codex",
+  "display_name": "OpenAI Codex",
+  "install": {
+    "skills_dir": "~/.agents/skills",
+    "plugins_mode": "flatten_enabled",
+    "plugins_dir": null,
+    "rules_file": "~/.codex/AGENTS.md"
+  },
+  "frontmatter": {
+    "strip_keys": [],
+    "rename_keys": {}
+  },
+  "capabilities": {
+    "interactive_question_tool": false,
+    "subagents": true,
+    "subagent_messaging": true,
+    "timers": false,
+    "artifacts_ui": false,
+    "compaction_hooks": false,
+    "worktree_guard_hook": false
+  },
+  "translations": {
+    "tool.read_file": "`functions.exec_command`",
+    "tool.write_file": "`tools.apply_patch`",
+    "tool.edit_file": "`tools.apply_patch`",
+    "tool.run_command": "`functions.exec_command`",
+    "tool.write_file_overwrite": "(`tools.apply_patch` to create or update the file)",
+    "tool.write_file_overwrite_flag": "(replace the file content with `tools.apply_patch`)",
+    "interaction.question_tool": "direct chat questions",
+    "interaction.ask_user": "ask the user in direct chat",
+    "paths.global_rules": "`~/.codex/AGENTS.md`/`AGENTS.md`",
+    "paths.artifact_dir": ".gtd",
+    "paths.scratch_dir": "/tmp",
+    "paths.conversation_dir": ".gtd",
+    "paths.subagent_dir": ".gtd/subagents",
+    "paths.review_contract_fallback": "`~/.agents/skills/code-review/review-contract.md`",
+    "subagent.self_type": "`self`",
+    "subagent.invoke_tool": "`collaboration.spawn_agent`",
+    "subagent.spawn_self_inline": "`collaboration.spawn_agent` with `fork_turns: \"all\"`",
+    "subagent.spawn_self_param_line": "**fork_turns**: `all`",
+    "subagent.send_message_tool": "`collaboration.send_message`",
+    "subagent.manage_tool": "`collaboration.list_agents` or `collaboration.interrupt_agent`"
+  }
+}
