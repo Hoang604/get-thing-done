@@ -1,4 +1,6 @@
+import contextlib
 import csv
+import dataclasses
 import importlib.util
 import io
 import json
@@ -1184,6 +1186,582 @@ class TestQuotaTracer(unittest.TestCase):
             self.assertAlmostEqual(sm.baseline_usd_per_pct, 6.0, places=2)
             self.assertAlmostEqual(sm.implied_k_total, 4.0, places=2)
             self.assertAlmostEqual(sm.expected_delta_4x, 2.10, places=2)
+
+    def test_cli_report_compact_default_and_verbose_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "trace.sqlite3"
+            reset_5h = "2026-04-08T17:00:00Z"
+            reset_wk = "2026-04-14T00:00:00Z"
+            # Baseline snapshot.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="alice@example.com",
+                        plan_tier="Google AI Ultra",
+                        conv_id="c-neon",
+                        model_name="Gemini 4 Neon (High)",
+                        q5h=1.00,
+                        q5h_reset=reset_5h,
+                        qwk=1.00,
+                        qwk_reset=reset_wk,
+                    ),
+                    now_ts=100.0,
+                ),
+                db_path=db,
+            )
+            # Neon: $3.00 across 1% 5h ($300.00/100%) and 0.5% weekly ($600.00/100%).
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="alice@example.com",
+                        plan_tier="Google AI Ultra",
+                        conv_id="c-neon",
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=1_000_000,
+                        q5h=0.99,
+                        q5h_reset=reset_5h,
+                        qwk=0.995,
+                        qwk_reset=reset_wk,
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db,
+            )
+            # Hydrogen: $1.50 across 1% 5h ($150.00/100%), no weekly drop.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="alice@example.com",
+                        plan_tier="Google AI Ultra",
+                        conv_id="c-hydro",
+                        model_name="Gemini 4 Hydrogen (Low)",
+                        effort="low",
+                        in_tok=1_000_000,
+                        q5h=0.98,
+                        q5h_reset=reset_5h,
+                        qwk=0.995,
+                        qwk_reset=reset_wk,
+                    ),
+                    now_ts=120.0,
+                ),
+                db_path=db,
+            )
+
+            def _run_cli(argv: list[str]) -> tuple[int, str]:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = quota_tracer.main(argv)
+                return rc, buf.getvalue()
+
+            rc_compact, compact_out = _run_cli(["report", "--db", str(db), "--no-sync"])
+            rc_verbose, verbose_out = _run_cli(
+                ["report", "--db", str(db), "--no-sync", "--verbose"]
+            )
+            rc_short_v, short_v_out = _run_cli(
+                ["report", "--db", str(db), "--no-sync", "-v"]
+            )
+            rc_5h, only_5h_out = _run_cli(
+                ["report", "--db", str(db), "--no-sync", "--window", "5h"]
+            )
+
+            self.assertEqual(rc_compact, 0)
+            self.assertEqual(rc_verbose, 0)
+            self.assertEqual(rc_short_v, 0)
+            self.assertEqual(rc_5h, 0)
+
+            reports, _ = quota_tracer.build_reports(db_path=db)
+            self.assertEqual(
+                compact_out.rstrip("\n"),
+                quota_tracer.render_text_report(reports, verbose=False),
+            )
+            self.assertEqual(
+                verbose_out.rstrip("\n"),
+                quota_tracer.render_text_report(reports, verbose=True),
+            )
+            self.assertEqual(short_v_out, verbose_out)
+            self.assertLess(len(compact_out.splitlines()), len(verbose_out.splitlines()))
+
+            self.assertIn("alice@example.com", compact_out)
+            self.assertIn("Google AI Ultra", compact_out)
+            self.assertIn("Gemini 4 Neon", compact_out)
+            self.assertIn("Gemini 4 Hydrogen", compact_out)
+            self.assertIn("300.00", compact_out)
+            self.assertIn("600.00", compact_out)
+            self.assertIn("150.00", compact_out)
+            window_key_5h = reports[0].windows[0].window_reset_time
+            self.assertNotIn(window_key_5h, compact_out)
+            self.assertIn(window_key_5h, verbose_out)
+
+            neon_line = next(
+                line for line in compact_out.splitlines() if "Gemini 4 Neon" in line
+            )
+            hydro_line = next(
+                line for line in compact_out.splitlines() if "Gemini 4 Hydrogen" in line
+            )
+            self.assertLess(neon_line.index("300.00"), neon_line.index("600.00"))
+            self.assertIn("150.00", hydro_line)
+            self.assertNotIn("600.00", hydro_line)
+            self.assertEqual(len(neon_line.split("|")), len(hydro_line.split("|")))
+            self.assertEqual(
+                quota_tracer.render_text_report(list(reversed(reports)), verbose=False),
+                compact_out.rstrip("\n"),
+            )
+
+            self.assertIn("300.00", only_5h_out)
+            self.assertIn("150.00", only_5h_out)
+            self.assertNotIn("600.00", only_5h_out)
+
+    def test_compact_report_multi_account_empty_tier_and_empty_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            empty_db = Path(tmp_dir) / "empty.sqlite3"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_empty = quota_tracer.main(
+                    ["report", "--db", str(empty_db), "--no-sync"]
+                )
+            self.assertEqual(rc_empty, 0)
+            empty_out = buf.getvalue().strip()
+            self.assertTrue(empty_out)
+            self.assertEqual(
+                empty_out, quota_tracer.render_text_report([], verbose=False)
+            )
+            self.assertEqual(
+                empty_out, quota_tracer.render_text_report([], verbose=True)
+            )
+
+            db = Path(tmp_dir) / "multi.sqlite3"
+            # Account A with empty plan_tier.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="a@example.com",
+                        plan_tier="",
+                        conv_id="conv-a",
+                        q5h=1.00,
+                    ),
+                    now_ts=100.0,
+                ),
+                db_path=db,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="a@example.com",
+                        plan_tier="",
+                        conv_id="conv-a",
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=1_000_000,
+                        q5h=0.99,
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db,
+            )
+            # Account B with non-empty plan_tier.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="b@example.com",
+                        plan_tier="Google AI Pro",
+                        conv_id="conv-b",
+                        q5h=1.00,
+                    ),
+                    now_ts=200.0,
+                ),
+                db_path=db,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email="b@example.com",
+                        plan_tier="Google AI Pro",
+                        conv_id="conv-b",
+                        model_name="Gemini 4 Hydrogen (Low)",
+                        effort="low",
+                        in_tok=1_000_000,
+                        q5h=0.99,
+                    ),
+                    now_ts=210.0,
+                ),
+                db_path=db,
+            )
+
+            reports, _ = quota_tracer.build_reports(db_path=db, buckets=("gemini-5h",))
+            out = quota_tracer.render_text_report(reports, verbose=False)
+            self.assertNotIn("()", out)
+            self.assertIn("a@example.com", out)
+            self.assertIn("b@example.com", out)
+            self.assertIn("Google AI Pro", out)
+            blocks = out.split("\n\n")
+            self.assertEqual(len(blocks), 2)
+            self.assertIn("300.00", blocks[0])
+            self.assertNotIn("150.00", blocks[0])
+            self.assertIn("150.00", blocks[1])
+            self.assertNotIn("300.00", blocks[1])
+
+            custom_bucket_rep = dataclasses.replace(reports[0], bucket="gemini-custom")
+            custom_out = quota_tracer.render_text_report(
+                [custom_bucket_rep], verbose=False
+            )
+            self.assertIn("gemini-custom", custom_out)
+            self.assertIn("300.00", custom_out)
+
+    def test_compact_report_confounded_and_synthetic_model_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # DB 1: confounded priced interval + zero_observed_usage drop.
+            db1 = Path(tmp_dir) / "confounded.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(_make_payload(q5h=1.00), now_ts=100.0),
+                db_path=db1,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=1_000_000,
+                        q5h=0.99,
+                        running_subagents=1,
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db1,
+            )
+            # Zero observed usage drop (produces synthetic empty-model label).
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=1_000_000,
+                        q5h=0.98,
+                        running_subagents=0,
+                    ),
+                    now_ts=120.0,
+                ),
+                db_path=db1,
+            )
+
+            buf_clean = io.StringIO()
+            with contextlib.redirect_stdout(buf_clean):
+                rc_clean = quota_tracer.main(
+                    ["report", "--db", str(db1), "--no-sync", "--window", "5h"]
+                )
+            buf_conf = io.StringIO()
+            with contextlib.redirect_stdout(buf_conf):
+                rc_conf = quota_tracer.main(
+                    [
+                        "report",
+                        "--db",
+                        str(db1),
+                        "--no-sync",
+                        "--window",
+                        "5h",
+                        "--include-confounded",
+                    ]
+                )
+            self.assertEqual(rc_clean, 0)
+            self.assertEqual(rc_conf, 0)
+            clean_out = buf_clean.getvalue().strip()
+            conf_out = buf_conf.getvalue().strip()
+
+            reports_conf, _ = quota_tracer.build_reports(
+                db_path=db1, buckets=("gemini-5h",), include_confounded=True
+            )
+            none_label = next(
+                r.label
+                for r in reports_conf[0].factor_breakdowns["Model"]
+                if r.label != "Gemini 4 Neon"
+            )
+            self.assertNotIn("Gemini 4 Neon", clean_out)
+            self.assertNotIn("300.00", clean_out)
+            self.assertIn("Gemini 4 Neon", conf_out)
+            self.assertIn("300.00", conf_out)
+            self.assertNotIn(none_label, conf_out)
+            self.assertNotEqual(
+                clean_out.splitlines()[0], conf_out.splitlines()[0]
+            )
+
+            # DB 2: zero_observed_usage only -> clean notice vs include_confounded notice differ, neither fabricates 0.00.
+            db2 = Path(tmp_dir) / "zero_only.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(_make_payload(q5h=1.00), now_ts=100.0),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(_make_payload(q5h=0.99), now_ts=110.0),
+                db_path=db2,
+            )
+            reps2_clean, _ = quota_tracer.build_reports(
+                db_path=db2, buckets=("gemini-5h",), include_confounded=False
+            )
+            reps2_conf, _ = quota_tracer.build_reports(
+                db_path=db2, buckets=("gemini-5h",), include_confounded=True
+            )
+            out2_clean = quota_tracer.render_text_report(
+                reps2_clean, include_confounded=False, verbose=False
+            )
+            out2_conf = quota_tracer.render_text_report(
+                reps2_conf, include_confounded=True, verbose=False
+            )
+            self.assertNotIn("0.00", out2_clean)
+            self.assertNotIn("0.00", out2_conf)
+            self.assertNotEqual(out2_clean.splitlines()[1], out2_conf.splitlines()[1])
+
+            # DB 3: concrete model (n=1) vs synthetic mixed-model (n=2) -> concrete model still listed first.
+            db3 = Path(tmp_dir) / "mixed.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c1", q5h=1.00), now_ts=100.0
+                ),
+                db_path=db3,
+            )
+            # Interval 1: mixed (Neon + Hydrogen in same interval, q5h 1.00 -> 0.99).
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=1_000_000,
+                        q5h=1.00,
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db3,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        model_name="Gemini 4 Hydrogen (Low)",
+                        effort="low",
+                        in_tok=2_000_000,
+                        q5h=0.99,
+                    ),
+                    now_ts=120.0,
+                ),
+                db_path=db3,
+            )
+            # Interval 2: mixed again (Neon + Hydrogen in same interval, q5h 0.99 -> 0.98).
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        model_name="Gemini 4 Neon (High)",
+                        in_tok=3_000_000,
+                        q5h=0.99,
+                    ),
+                    now_ts=130.0,
+                ),
+                db_path=db3,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        model_name="Gemini 4 Hydrogen (Low)",
+                        effort="low",
+                        in_tok=4_000_000,
+                        q5h=0.98,
+                    ),
+                    now_ts=140.0,
+                ),
+                db_path=db3,
+            )
+            # Interval 3: concrete Hydrogen only (n=1, q5h 0.98 -> 0.97).
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        model_name="Gemini 4 Hydrogen (Low)",
+                        effort="low",
+                        in_tok=5_000_000,
+                        q5h=0.97,
+                    ),
+                    now_ts=150.0,
+                ),
+                db_path=db3,
+            )
+            reps3, _ = quota_tracer.build_reports(db_path=db3, buckets=("gemini-5h",))
+            mixed_label = next(
+                r.label
+                for r in reps3[0].factor_breakdowns["Model"]
+                if r.label != "Gemini 4 Hydrogen"
+            )
+            out3 = quota_tracer.render_text_report(reps3, verbose=False)
+            self.assertIn("Gemini 4 Hydrogen", out3)
+            self.assertIn(mixed_label, out3)
+            self.assertLess(out3.index("Gemini 4 Hydrogen"), out3.index(mixed_label))
+
+    def test_same_conv_transient_dip_rebound_does_not_ratchet_or_corrupt_rate(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Scenario 1: leading dip at window start + mid-window dip & rebound on same conv.
+            db1 = Path(tmp_dir) / "rebound.sqlite3"
+            rt = "2026-12-12T22:15:00Z"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c1", qwk=0.860, qwk_reset=rt), now_ts=100.0
+                ),
+                db_path=db1,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c1", qwk=0.870, qwk_reset=rt), now_ts=105.0
+                ),
+                db_path=db1,
+            )
+            # Transient dip (-1.5%) while burning $3.00, later rebounds to 0.8675.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", in_tok=1_000_000, qwk=0.855, qwk_reset=rt
+                    ),
+                    now_ts=110.0,
+                ),
+                db_path=db1,
+            )
+            # Settled drop: 0.870 -> 0.8675 (-0.25%) across $6.00 total -> $24.00/1%.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", in_tok=1_000_001, qwk=0.8675, qwk_reset=rt
+                    ),
+                    now_ts=120.0,
+                ),
+                db_path=db1,
+            )
+
+            ivs1, wins1_map = quota_tracer.build_intervals(
+                db_path=db1, buckets=("gemini-weekly",)
+            )
+            self.assertEqual(len(ivs1), 1)
+            self.assertTrue(ivs1[0].is_clean)
+            self.assertAlmostEqual(ivs1[0].delta_pct, 0.25, places=6)
+            self.assertAlmostEqual(ivs1[0].cost_usd or 0.0, 6.000003, places=4)
+            self.assertAlmostEqual(ivs1[0].usd_per_pct or 0.0, 24.000012, places=3)
+            wins1 = wins1_map[("alice@example.com", "Google AI Ultra", "gemini-weekly")]
+            self.assertEqual(len(wins1), 1)
+            self.assertAlmostEqual(wins1[0].start_fraction, 0.870, places=6)
+            self.assertAlmostEqual(wins1[0].total_delta_pct, 0.25, places=6)
+
+            # Scenario 2: skipped transient dip from a concurrent tab still marks next interval confounded.
+            db2 = Path(tmp_dir) / "rebound_concurrent.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c1", q5h=0.90, q5h_reset=rt), now_ts=200.0
+                ),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c2", q5h=0.88, q5h_reset=rt), now_ts=205.0
+                ),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="c2", q5h=0.90, q5h_reset=rt), now_ts=207.0
+                ),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", in_tok=1_000_000, q5h=0.89, q5h_reset=rt
+                    ),
+                    now_ts=210.0,
+                ),
+                db_path=db2,
+            )
+            ivs2, _ = quota_tracer.build_intervals(db_path=db2, buckets=("gemini-5h",))
+            self.assertEqual(len(ivs2), 1)
+            self.assertAlmostEqual(ivs2[0].delta_pct, 1.0, places=6)
+            self.assertFalse(ivs2[0].is_clean)
+
+    def test_cross_tab_snapshot_pair_confounded_only_when_tabs_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            rt = "2026-12-12T22:15:00Z"
+
+            # Case 1: steps on tab-a, closing drop snapshot from tab-b -> confounded.
+            db1 = Path(tmp_dir) / "case1.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab-a", qwk=0.90, qwk_reset=rt), now_ts=100.0
+                ),
+                db_path=db1,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="tab-a", in_tok=1_000_000, qwk=0.90, qwk_reset=rt
+                    ),
+                    now_ts=105.0,
+                ),
+                db_path=db1,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab-b", qwk=0.89, qwk_reset=rt), now_ts=110.0
+                ),
+                db_path=db1,
+            )
+            ivs1, _ = quota_tracer.build_intervals(
+                db_path=db1, buckets=("gemini-weekly",)
+            )
+            self.assertEqual(len(ivs1), 1)
+            self.assertFalse(ivs1[0].is_clean)
+
+            # Case 2: anchor from tab-a, steps+drop on tab-b, tab-a polls again later -> confounded.
+            db2 = Path(tmp_dir) / "case2.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab-a", qwk=0.90, qwk_reset=rt), now_ts=200.0
+                ),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="tab-b", in_tok=1_000_000, qwk=0.89, qwk_reset=rt
+                    ),
+                    now_ts=210.0,
+                ),
+                db_path=db2,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab-a", qwk=0.90, qwk_reset=rt), now_ts=220.0
+                ),
+                db_path=db2,
+            )
+            ivs2, _ = quota_tracer.build_intervals(
+                db_path=db2, buckets=("gemini-weekly",)
+            )
+            self.assertEqual(len(ivs2), 1)
+            self.assertFalse(ivs2[0].is_clean)
+
+            # Case 3: sequential handoff (tab-a finishes, never appears again; tab-b runs) -> clean.
+            db3 = Path(tmp_dir) / "case3.sqlite3"
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(conv_id="tab-a", qwk=0.90, qwk_reset=rt), now_ts=300.0
+                ),
+                db_path=db3,
+            )
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="tab-b", in_tok=1_000_000, qwk=0.89, qwk_reset=rt
+                    ),
+                    now_ts=310.0,
+                ),
+                db_path=db3,
+            )
+            ivs3, _ = quota_tracer.build_intervals(
+                db_path=db3, buckets=("gemini-weekly",)
+            )
+            self.assertEqual(len(ivs3), 1)
+            self.assertTrue(ivs3[0].is_clean)
 
 
 if __name__ == "__main__":

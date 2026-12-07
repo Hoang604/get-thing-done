@@ -1519,6 +1519,27 @@ def _load_merged_gemini_steps(
     return merged
 
 
+def _detect_same_conv_transient_dips(
+    win_group: Sequence[sqlite3.Row],
+) -> tuple[list[bool], dict[str, float]]:
+    n: int = len(win_group)
+    is_dip: list[bool] = [False] * n
+    suffix_max_by_conv: dict[str, float] = {}
+    last_ts_by_conv: dict[str, float] = {}
+    for idx in range(n - 1, -1, -1):
+        row: sqlite3.Row = win_group[idx]
+        cid: str = str(row["conversation_id"])
+        frac: float = float(row["remaining_fraction"])
+        ts: float = float(row["ts"])
+        if cid not in last_ts_by_conv:
+            last_ts_by_conv[cid] = ts
+        if cid in suffix_max_by_conv and suffix_max_by_conv[cid] > frac + FRACTION_EPSILON:
+            is_dip[idx] = True
+        elif cid not in suffix_max_by_conv or frac > suffix_max_by_conv[cid]:
+            suffix_max_by_conv[cid] = frac
+    return is_dip, last_ts_by_conv
+
+
 def build_intervals(
     db_path: Path = DEFAULT_DB_PATH,
     email_filter: str | None = None,
@@ -1655,7 +1676,11 @@ def build_intervals(
 
         win_reconciliations: list[WindowReconciliation] = []
         for win_group in windows_snaps:
-            first_snap: sqlite3.Row = win_group[0]
+            is_dip, last_conv_ts_in_win = _detect_same_conv_transient_dips(win_group)
+            first_idx: int = next(
+                idx for idx in range(len(win_group)) if not is_dip[idx]
+            )
+            first_snap: sqlite3.Row = win_group[first_idx]
             last_snap: sqlite3.Row = win_group[-1]
             w_key: str = _window_key(
                 str(last_snap["reset_time"])
@@ -1667,13 +1692,28 @@ def build_intervals(
 
             anchor_snap: sqlite3.Row = first_snap
             anchor_f: float = float(anchor_snap["remaining_fraction"])
-            stale_conv_ids: set[str] = set()
+            stale_conv_ids: set[str] = {
+                str(win_group[idx]["conversation_id"]) for idx in range(first_idx)
+            }
+            skipped_subagent: bool = any(
+                int(win_group[idx]["running_subagents"]) > 0 for idx in range(first_idx)
+            )
 
-            for curr_s in win_group[1:]:
+            for curr_idx in range(first_idx + 1, len(win_group)):
+                curr_s: sqlite3.Row = win_group[curr_idx]
                 curr_f = float(curr_s["remaining_fraction"])
+                curr_conv: str = str(curr_s["conversation_id"])
+                if is_dip[curr_idx]:
+                    # Transient downward dip that later rebounds on the same conversation; do not ratchet anchor_f.
+                    stale_conv_ids.add(curr_conv)
+                    if int(curr_s["running_subagents"]) > 0:
+                        skipped_subagent = True
+                    continue
                 if curr_f > anchor_f + FRACTION_EPSILON:
                     # Stale out-of-order quota poll within the same reset window; do not double-count.
-                    stale_conv_ids.add(str(curr_s["conversation_id"]))
+                    stale_conv_ids.add(curr_conv)
+                    if int(curr_s["running_subagents"]) > 0:
+                        skipped_subagent = True
                     continue
                 delta_f: float = anchor_f - curr_f
                 if delta_f <= FRACTION_EPSILON:
@@ -1695,6 +1735,11 @@ def build_intervals(
                     sorted({s.conversation_id for s in iv_steps})
                 )
                 all_active_convs: set[str] = set(conv_ids) | stale_conv_ids
+                anc_conv: str = str(anchor_snap["conversation_id"])
+                if iv_steps:
+                    all_active_convs.add(curr_conv)
+                    if anc_conv != curr_conv and last_conv_ts_in_win[anc_conv] > start_ts:
+                        all_active_convs.add(anc_conv)
                 if len(all_active_convs) > 1:
                     confounders.append("concurrent_conversations")
 
@@ -1703,6 +1748,7 @@ def build_intervals(
                 )
                 if (
                     sub_in_range
+                    or skipped_subagent
                     or has_sub_steps
                     or int(curr_s["running_subagents"]) > 0
                     or any(s.running_subagents > 0 for s in iv_steps)
@@ -1858,6 +1904,7 @@ def build_intervals(
                 anchor_snap = curr_s
                 anchor_f = curr_f
                 stale_conv_ids.clear()
+                skipped_subagent = False
 
             total_w_delta: float = (
                 float(first_snap["remaining_fraction"]) - anchor_f
@@ -2510,11 +2557,95 @@ def _fmt_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[st
     return out
 
 
-def render_text_report(
+def _compact_bucket_header(bucket: str) -> str:
+    if bucket == "gemini-5h":
+        return "5h (~USD)"
+    if bucket == "gemini-weekly":
+        return "Weekly (~USD)"
+    return f"{bucket} (~USD)"
+
+
+def _bucket_sort_key(bucket: str) -> tuple[int, str]:
+    if bucket in GEMINI_BUCKETS:
+        return (GEMINI_BUCKETS.index(bucket), bucket)
+    return (len(GEMINI_BUCKETS), bucket)
+
+
+def _render_compact_report(
     reports: Sequence[BucketReport], include_confounded: bool = False
+) -> str:
+    by_account: dict[tuple[str, str], list[BucketReport]] = {}
+    for rep in reports:
+        by_account.setdefault((rep.email, rep.plan_tier), []).append(rep)
+
+    lines: list[str] = []
+    mode_tag: str = " [incl. confounded]" if include_confounded else ""
+
+    for idx, ((email, plan_tier), acct_reports) in enumerate(by_account.items()):
+        if idx > 0:
+            lines.append("")
+        tier_part: str = f" ({plan_tier})" if plan_tier else ""
+        lines.append(f"{email}{tier_part}{mode_tag}")
+
+        ordered_reports: list[BucketReport] = sorted(
+            acct_reports, key=lambda r: _bucket_sort_key(r.bucket)
+        )
+        buckets: list[str] = [r.bucket for r in ordered_reports]
+
+        model_rows: dict[str, dict[str, FactorRow]] = {}
+        model_counts: dict[str, int] = {}
+        for rep in ordered_reports:
+            for row in rep.factor_breakdowns["Model"]:
+                if row.label == "<none>":
+                    continue
+                model_rows.setdefault(row.label, {})[rep.bucket] = row
+                model_counts[row.label] = model_counts.get(row.label, 0) + row.count
+
+        if not model_rows:
+            has_confounded: bool = any(r.confounded_intervals > 0 for r in ordered_reports)
+            if not include_confounded and has_confounded:
+                lines.append(
+                    "  No clean priced model intervals yet (use --include-confounded or --verbose)."
+                )
+            else:
+                lines.append("  No priced model intervals yet.")
+            continue
+
+        sorted_models: list[str] = sorted(
+            model_rows.keys(),
+            key=lambda m: (
+                1 if (m.startswith("<") and m.endswith(">")) else 0,
+                -model_counts[m],
+                m,
+            ),
+        )
+        headers: list[str] = ["Model", *(_compact_bucket_header(b) for b in buckets)]
+        tbl_rows: list[list[str]] = []
+        for model_name in sorted_models:
+            per_bucket: dict[str, FactorRow] = model_rows[model_name]
+            cells: list[str] = [model_name]
+            for b in buckets:
+                if b in per_bucket:
+                    row = per_bucket[b]
+                    cells.append(f"~${row.median_usd_per_pct * 100.0:.2f} (n={row.count})")
+                else:
+                    cells.append("-")
+            tbl_rows.append(cells)
+
+        lines.extend(_fmt_table(headers, tbl_rows))
+
+    return "\n".join(lines)
+
+
+def render_text_report(
+    reports: Sequence[BucketReport],
+    include_confounded: bool = False,
+    verbose: bool = False,
 ) -> str:
     if not reports:
         return "No Gemini quota trace data found matching the filters."
+    if not verbose:
+        return _render_compact_report(reports, include_confounded=include_confounded)
 
     lines: list[str] = []
     mode_str: str = "ALL priced intervals (incl. confounded)" if include_confounded else "CLEAN intervals only"
@@ -2944,6 +3075,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Include confounded intervals in $/1%% statistics and factor breakdowns.",
     )
     parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show full diagnostic report instead of the minimal per-model API USD estimate.",
+    )
+    parser.add_argument(
         "--export",
         choices=("json", "csv"),
         default=None,
@@ -3025,7 +3162,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(exported)
         return 0
 
-    print(render_text_report(reports, include_confounded=args.include_confounded))
+    print(
+        render_text_report(
+            reports,
+            include_confounded=args.include_confounded,
+            verbose=args.verbose,
+        )
+    )
     return 0
 
 
