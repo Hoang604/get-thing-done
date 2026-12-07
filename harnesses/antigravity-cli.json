@@ -1,0 +1,55 @@
+{
+  "id": "antigravity-cli",
+  "display_name": "Google Antigravity CLI",
+  "install": {
+    "skills_dir": "~/.gemini/antigravity-cli/skills",
+    "plugins_mode": "native",
+    "plugins_dir": "~/.gemini/config/plugins",
+    "rules_file": "~/.gemini/GEMINI.md"
+  },
+  "frontmatter": {
+    "strip_keys": [],
+    "rename_keys": {}
+  },
+  "capabilities": {
+    "interactive_question_tool": true,
+    "subagents": true,
+    "subagent_messaging": true,
+    "timers": true,
+    "artifacts_ui": true,
+    "compaction_hooks": true,
+    "worktree_guard_hook": true
+  },
+  "translations": {
+    "tool.read_file": "`read_file`",
+    "tool.write_file": "`write_file`",
+    "tool.edit_file": "`edit_file`",
+    "tool.run_command": "`run_command`",
+    "tool.write_file_overwrite": "(`write_file` first, `edit_file` or `write_file` `Overwrite: true` on updates)",
+    "tool.write_file_overwrite_flag": "(`Overwrite: true`)",
+    "interaction.question_tool": "`ask_question`",
+    "interaction.ask_user": "call `ask_question`",
+    "interaction.ask_multi_select": "`is_multi_select: true`",
+    "interaction.ask_tabs_spec": "Use `questions: [...]` with fields `is_multi_select` (`false` for Tabs 1–3, `true` for Tab 4), `question`, and `options`.",
+    "paths.global_rules": "`GEMINI.md`/`AGENTS.md`",
+    "paths.artifact_dir": "<Artifact Directory>",
+    "paths.scratch_dir": "<Artifact Directory>/scratch",
+    "paths.conversation_dir": "<appDataDir>/brain/<conversation-id>",
+    "paths.subagent_dir": "<appDataDir>/brain/<your-conversation-id>",
+    "paths.review_contract_fallback": "`<appDataDir>/../config/plugins/gtd-audit/skills/code-review/review-contract.md`",
+    "subagent.self_type": "`self`",
+    "subagent.invoke_tool": "`invoke_subagent`",
+    "subagent.spawn_self_inline": "`invoke_subagent` with `TypeName: \"self\"` and `Model: \"inherit\"`",
+    "subagent.spawn_self_param_line": "**TypeName**: `self`",
+    "subagent.send_message_tool": "`send_message`",
+    "subagent.manage_tool": "`manage_subagents`",
+    "timer.schedule_tool": "`schedule`",
+    "timer.duration_field": "DurationSeconds",
+    "timer.condition_field": "TimerCondition",
+    "timer.prompt_field": "Prompt",
+    "artifact.metadata_name": "`ArtifactMetadata`",
+    "artifact.flag_review": "`RequestFeedback: true`",
+    "artifact.flag_no_review": "`RequestFeedback: false`",
+    "artifact.flag_user_facing_draft": "`UserFacing: true, RequestFeedback: false`"
+  }
+}

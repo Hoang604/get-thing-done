@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "capabilities": {
+    "interactive_question_tool": {
+      "description": "Harness provides a dedicated structured user-question tool (with option lists / multi-select) rather than asking in plain chat.",
+      "requires": []
+    },
+    "subagents": {
+      "description": "Harness can spawn isolated subagents from a parent agent.",
+      "requires": []
+    },
+    "subagent_messaging": {
+      "description": "Harness can send follow-up messages to running/idle subagents and manage (list/kill) their lifecycle.",
+      "requires": ["subagents"]
+    },
+    "timers": {
+      "description": "Harness provides an async timer/schedule tool that wakes the parent when a budget expires so it can send a graceful stop to a subagent.",
+      "requires": ["subagents", "subagent_messaging"]
+    },
+    "artifacts_ui": {
+      "description": "Harness provides a dedicated conversation artifact UI with explicit metadata flags (e.g., ArtifactMetadata, UserFacing, RequestFeedback).",
+      "requires": []
+    },
+    "compaction_hooks": {
+      "description": "Harness runs pre-compaction context-budget warnings / 1-step tool deferral and uses the `<summary>` / `<CONTEXT_SUMMARY>` compaction protocol.",
+      "requires": []
+    },
+    "worktree_guard_hook": {
+      "description": "Harness enforces a session worktree-isolation hook and stateless per-command shell requiring `cd \"$WORKTREE_PATH\" && ...`.",
+      "requires": []
+    }
+  },
+  "keys": {
+    "tool.read_file": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Backtick-wrapped name of the tool used to read files from disk.",
+      "usage_example": "Read the report in full with {{tool.read_file}}.",
+      "reference": "`read_file`"
+    },
+    "tool.write_file": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Backtick-wrapped name of the tool used to create or overwrite files on disk.",
+      "usage_example": "Write the finalized file using {{tool.write_file}}.",
+      "reference": "`write_file`"
+    },
+    "tool.edit_file": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Backtick-wrapped name of the tool used to perform targeted edits on an existing file.",
+      "usage_example": "Update stale entries in the report via {{tool.edit_file}}.",
+      "reference": "`edit_file`"
+    },
+    "tool.run_command": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Backtick-wrapped name of the tool used to execute shell commands.",
+      "usage_example": "Locate unranged targets via {{tool.run_command}} first.",
+      "reference": "`run_command`"
+    },
+    "tool.write_file_overwrite": {
+      "kind": "phrase",
+      "required_capability": null,
+      "description": "Parenthetical instruction describing how to create on first save and overwrite/edit on subsequent updates.",
+      "usage_example": "Save checkpoint state to the report {{tool.write_file_overwrite}}.",
+      "reference": "(`write_file` first, `edit_file` or `write_file` `Overwrite: true` on updates)"
+    },
+    "tool.write_file_overwrite_flag": {
+      "kind": "phrase",
+      "required_capability": null,
+      "description": "Short parenthetical specifying how to overwrite an existing file when rewriting a report after each batch.",
+      "usage_example": "Then rewrite it {{tool.write_file_overwrite_flag}} after each subsequent batch.",
+      "reference": "(`Overwrite: true`)"
+    },
+    "interaction.question_tool": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Noun phrase naming the mechanism used to ask structured clarifying questions (tool name in backticks if interactive_question_tool is true, or 'direct chat questions' if false).",
+      "usage_example": "Deliver only {{interaction.question_tool}} prompts in the conversation until Step 3.",
+      "reference": "`ask_question`"
+    },
+    "interaction.ask_user": {
+      "kind": "phrase",
+      "required_capability": null,
+      "description": "Imperative verb phrase instructing the agent to ask the user the prepared questions.",
+      "usage_example": "Before editing, {{interaction.ask_user}} constructed strictly from those rulings.",
+      "reference": "call `ask_question`"
+    },
+    "interaction.ask_multi_select": {
+      "kind": "token",
+      "required_capability": "interactive_question_tool",
+      "description": "Backtick-wrapped parameter/syntax for enabling multi-select in the structured question tool.",
+      "usage_example": "Use {{interaction.ask_multi_select}} when multiple independent choices can be selected simultaneously.",
+      "reference": "`is_multi_select: true`"
+    },
+    "interaction.ask_tabs_spec": {
+      "kind": "block",
+      "required_capability": "interactive_question_tool",
+      "description": "Format specification for passing multi-tab structured questions (4 tabs: single-select or multi-select, question, options).",
+      "usage_example": "Synthesize the findings and {{interaction.ask_user}} with 4 self-contained tabs:\n{{interaction.ask_tabs_spec}}",
+      "reference": "Use `questions: [...]` with fields `is_multi_select` (`false` for Tabs 1–3, `true` for Tab 4), `question`, and `options`."
+    },
+    "paths.global_rules": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Filename(s) of the global/user-level instruction file loaded by this harness.",
+      "usage_example": "Rule on each claim against the global rules ({{paths.global_rules}}) and the project rules.",
+      "reference": "`GEMINI.md`/`AGENTS.md`"
+    },
+    "paths.artifact_dir": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Plain directory path expression (without backticks) where persistent plan artifacts are stored for the active session.",
+      "usage_example": "Compile the initial plan in `{{paths.artifact_dir}}/implementation_plan.md`.",
+      "reference": "<Artifact Directory>"
+    },
+    "paths.scratch_dir": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Plain directory path expression (without backticks) for temporary scratch files stored outside the repository workspace.",
+      "usage_example": "Record traces in a single scratch file at `{{paths.scratch_dir}}/interview-<id>.md`.",
+      "reference": "<Artifact Directory>/scratch"
+    },
+    "paths.conversation_dir": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Plain directory path expression (without backticks) for the active conversation's working/output directory.",
+      "usage_example": "Write `{{paths.conversation_dir}}/loop_dag.md` from those user rulings.",
+      "reference": "<appDataDir>/brain/<conversation-id>"
+    },
+    "paths.subagent_dir": {
+      "kind": "token",
+      "required_capability": "subagents",
+      "description": "Plain directory path expression (without backticks) where a subagent writes its own output reports and checkpoints.",
+      "usage_example": "Write the full result to `{{paths.subagent_dir}}/<artifact>.md`.",
+      "reference": "<appDataDir>/brain/<your-conversation-id>"
+    },
+    "paths.review_contract_fallback": {
+      "kind": "token",
+      "required_capability": null,
+      "description": "Fallback path to code-review's review-contract.md when a reviewer reference is invoked directly.",
+      "usage_example": "Read the contract at the supplied path (or {{paths.review_contract_fallback}} if invoked directly).",
+      "reference": "`<appDataDir>/../config/plugins/gtd-audit/skills/code-review/review-contract.md`"
+    },
+    "subagent.self_type": {
+      "kind": "token",
+      "required_capability": "subagents",
+      "description": "Backtick-wrapped type label for a subagent that inherits the parent agent's full capabilities and model.",
+      "usage_example": "Dispatch a {{subagent.self_type}} subagent to audit the plan.",
+      "reference": "`self`"
+    },
+    "subagent.invoke_tool": {
+      "kind": "token",
+      "required_capability": "subagents",
+      "description": "Backtick-wrapped name of the tool used to launch a subagent.",
+      "usage_example": "Output the verbatim prompt sent to {{subagent.invoke_tool}} inside a blockquote.",
+      "reference": "`invoke_subagent`"
+    },
+    "subagent.spawn_self_inline": {
+      "kind": "phrase",
+      "required_capability": "subagents",
+      "description": "Inline phrase instructing how to invoke a fresh inheriting subagent (tool name plus default inheritance parameters).",
+      "usage_example": "Always call {{subagent.spawn_self_inline}} with the prompt below.",
+      "reference": "`invoke_subagent` with `TypeName: \"self\"` and `Model: \"inherit\"`"
+    },
+    "subagent.spawn_self_param_line": {
+      "kind": "token",
+      "required_capability": "subagents",
+      "description": "Single bullet-item key/value specifying the inheriting subagent type parameter in a dispatch spec.",
+      "usage_example": "- {{subagent.spawn_self_param_line}}\n- **Role**: `Boundary Auditor`",
+      "reference": "**TypeName**: `self`"
+    },
+    "subagent.send_message_tool": {
+      "kind": "token",
+      "required_capability": "subagent_messaging",
+      "description": "Backtick-wrapped name of the tool used to send a follow-up message to an existing subagent.",
+      "usage_example": "Deliver the user's ruling back to the subagent via {{subagent.send_message_tool}}.",
+      "reference": "`send_message`"
+    },
+    "subagent.manage_tool": {
+      "kind": "token",
+      "required_capability": "subagent_messaging",
+      "description": "Backtick-wrapped name of the tool used to list or terminate subagents.",
+      "usage_example": "Leave the subagent idle without calling {{subagent.manage_tool}} to kill it.",
+      "reference": "`manage_subagents`"
+    },
+    "timer.schedule_tool": {
+      "kind": "token",
+      "required_capability": "timers",
+      "description": "Backtick-wrapped name of the async timer/scheduler tool.",
+      "usage_example": "Call {{timer.schedule_tool}} once per subagent so each timer cancels if it finishes early.",
+      "reference": "`schedule`"
+    },
+    "timer.duration_field": {
+      "kind": "token",
+      "required_capability": "timers",
+      "description": "Backtick-wrapped parameter name for the timer duration in seconds.",
+      "usage_example": "- **{{timer.duration_field}}**: `600`",
+      "reference": "DurationSeconds"
+    },
+    "timer.condition_field": {
+      "kind": "token",
+      "required_capability": "timers",
+      "description": "Backtick-wrapped parameter name for early-cancellation condition tied to a subagent ID.",
+      "usage_example": "- **{{timer.condition_field}}**: `<subagent conversation ID>`",
+      "reference": "TimerCondition"
+    },
+    "timer.prompt_field": {
+      "kind": "token",
+      "required_capability": "timers",
+      "description": "Backtick-wrapped parameter name for the wakeup prompt delivered when the timer fires.",
+      "usage_example": "- **{{timer.prompt_field}}**: `Budget exhausted: ...`",
+      "reference": "Prompt"
+    },
+    "artifact.metadata_name": {
+      "kind": "token",
+      "required_capability": "artifacts_ui",
+      "description": "Backtick-wrapped name of the metadata object/parameter attached to user-facing artifacts.",
+      "usage_example": "Update the plan while preserving its {{artifact.metadata_name}}.",
+      "reference": "`ArtifactMetadata`"
+    },
+    "artifact.flag_review": {
+      "kind": "token",
+      "required_capability": "artifacts_ui",
+      "description": "Backtick-wrapped metadata flag marking an artifact ready for user review/approval.",
+      "usage_example": "Finalize the plan with {{artifact.flag_review}}.",
+      "reference": "`RequestFeedback: true`"
+    },
+    "artifact.flag_no_review": {
+      "kind": "token",
+      "required_capability": "artifacts_ui",
+      "description": "Backtick-wrapped metadata flag marking a draft or automatic artifact not requesting approval.",
+      "usage_example": "Save draft checkpoint with {{artifact.flag_no_review}}.",
+      "reference": "`RequestFeedback: false`"
+    },
+    "artifact.flag_user_facing_draft": {
+      "kind": "token",
+      "required_capability": "artifacts_ui",
+      "description": "Backtick-wrapped metadata flags marking a user-facing artifact that does not pause for approval.",
+      "usage_example": "Write loop_dag.md ({{artifact.flag_user_facing_draft}}).",
+      "reference": "`UserFacing: true, RequestFeedback: false`"
+    }
+  }
+}
