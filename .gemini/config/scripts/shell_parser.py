@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical stdlib quote-aware POSIX shell command lexer and segment splitter."""
+"""Canonical stdlib quote- and heredoc-aware POSIX shell command lexer and segment splitter."""
 
 from __future__ import annotations
 
@@ -8,6 +8,9 @@ from dataclasses import dataclass
 
 _ENV_ASSIGN_RE: re.Pattern[str] = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 _FD_REDIR_RE: re.Pattern[str] = re.compile(r"^[0-9]+$")
+_STDOUT_FILE_REDIRS: frozenset[str] = frozenset(
+    {">", ">>", ">|", "&>", "&>>", "1>", "1>>", "1>|"}
+)
 
 
 @dataclass(frozen=True)
@@ -17,24 +20,19 @@ class ShellSegment:
     tokens: tuple[str, ...]
     env_assignments: tuple[tuple[str, str], ...]
     pipeline_index: int
-    # List/pipe connector preceding this segment: "", "&&", "||", ";", "\n", "|", "&".
-    connector_before: str
-    has_redirect: bool
-    has_expansion: bool
-    has_background_op: bool
+    has_stdout_redirect: bool
 
 
 @dataclass(frozen=True)
 class _LexItem:
     kind: str  # "WORD" | "OP" | "REDIR"
     text: str
-    has_expansion: bool = False
 
 
 def _scan_command_subst(cmd: str, start_idx: int) -> int | None:
-    """Scan a `$(...)` substitution starting at `$`; return index past closing `)` or None."""
+    """Scan a `$(...)` or `<(...)` substitution; return index past closing `)` or None."""
     n: int = len(cmd)
-    i: int = start_idx + 2  # past "$("
+    i: int = start_idx + 2  # past "$(" or "<("
     depth: int = 1
     in_single: bool = False
     in_double: bool = False
@@ -117,10 +115,39 @@ def _scan_backtick(cmd: str, start_idx: int) -> int | None:
     return None
 
 
+def _skip_heredoc_bodies(
+    cmd: str, start_idx: int, pending_heredocs: list[tuple[str, bool]]
+) -> int | None:
+    """Skip queued heredoc bodies starting after a newline; return next index or None if unterminated."""
+    n: int = len(cmd)
+    i: int = start_idx
+    for delim, strip_tabs in pending_heredocs:
+        found: bool = False
+        while i <= n:
+            if i == n:
+                break
+            nl: int = cmd.find("\n", i)
+            if nl == -1:
+                line: str = cmd[i:n].rstrip("\r")
+                i = n
+            else:
+                line = cmd[i:nl].rstrip("\r")
+                i = nl + 1
+            candidate: str = line.lstrip("\t") if strip_tabs else line
+            if candidate == delim:
+                found = True
+                break
+        if not found:
+            return None
+    return i
+
+
 def _lex(cmd: str) -> list[_LexItem] | None:
     items: list[_LexItem] = []
     n: int = len(cmd)
     i: int = 0
+    awaiting_heredoc_strip: bool | None = None
+    pending_heredocs: list[tuple[str, bool]] = []
 
     while i < n:
         ch: str = cmd[i]
@@ -135,9 +162,21 @@ def _lex(cmd: str) -> list[_LexItem] | None:
             continue
 
         if ch == "\n":
+            if awaiting_heredoc_strip is not None:
+                return None
             items.append(_LexItem(kind="OP", text="\n"))
             i += 1
+            if pending_heredocs:
+                next_i = _skip_heredoc_bodies(cmd, i, pending_heredocs)
+                if next_i is None:
+                    return None
+                pending_heredocs.clear()
+                i = next_i
             continue
+
+        if ch in (";", "|", "&"):
+            if awaiting_heredoc_strip is not None:
+                return None
 
         if ch == ";":
             items.append(_LexItem(kind="OP", text=";"))
@@ -170,27 +209,31 @@ def _lex(cmd: str) -> list[_LexItem] | None:
             continue
 
         if ch in (">", "<"):
+            if awaiting_heredoc_strip is not None:
+                return None
             if ch == ">" and i + 1 < n and cmd[i + 1] in (">", "&", "|"):
                 items.append(_LexItem(kind="REDIR", text=cmd[i : i + 2]))
                 i += 2
             elif ch == "<" and i + 1 < n and cmd[i + 1] == "<":
-                if i + 2 < n and cmd[i + 2] in ("<", "-"):
-                    items.append(_LexItem(kind="REDIR", text=cmd[i : i + 3]))
+                if i + 2 < n and cmd[i + 2] == "<":
+                    items.append(_LexItem(kind="REDIR", text="<<<"))
+                    i += 3
+                elif i + 2 < n and cmd[i + 2] == "-":
+                    items.append(_LexItem(kind="REDIR", text="<<-"))
+                    awaiting_heredoc_strip = True
                     i += 3
                 else:
                     items.append(_LexItem(kind="REDIR", text="<<"))
+                    awaiting_heredoc_strip = False
                     i += 2
             elif ch == "<" and i + 1 < n and cmd[i + 1] == "&":
                 items.append(_LexItem(kind="REDIR", text="<&"))
                 i += 2
             elif ch == "<" and i + 1 < n and cmd[i + 1] == "(":
-                # Process substitution <(...) is treated as an expansion word.
                 end_ps = _scan_command_subst(cmd, i)
                 if end_ps is None:
                     return None
-                items.append(
-                    _LexItem(kind="WORD", text=cmd[i:end_ps], has_expansion=True)
-                )
+                items.append(_LexItem(kind="WORD", text=cmd[i:end_ps]))
                 i = end_ps
             else:
                 items.append(_LexItem(kind="REDIR", text=ch))
@@ -199,7 +242,6 @@ def _lex(cmd: str) -> list[_LexItem] | None:
 
         # Scan a word token (may contain quoted spans, escapes, and substitutions).
         buf: list[str] = []
-        word_has_expansion: bool = False
         word_had_quote: bool = False
 
         while i < n:
@@ -254,30 +296,18 @@ def _lex(cmd: str) -> list[_LexItem] | None:
                         i += 1
                         closed = True
                         break
-                    if dc == "$":
-                        if i + 1 < n and cmd[i + 1] == "(":
-                            end_sub = _scan_command_subst(cmd, i)
-                            if end_sub is None:
-                                return None
-                            buf.append(cmd[i:end_sub])
-                            word_has_expansion = True
-                            i = end_sub
-                            continue
-                        if i + 1 < n and (
-                            cmd[i + 1].isalpha()
-                            or cmd[i + 1] in ("_", "{", "?", "!", "$", "@", "*", "#")
-                            or cmd[i + 1].isdigit()
-                        ):
-                            word_has_expansion = True
-                        buf.append(dc)
-                        i += 1
+                    if dc == "$" and i + 1 < n and cmd[i + 1] == "(":
+                        end_sub = _scan_command_subst(cmd, i)
+                        if end_sub is None:
+                            return None
+                        buf.append(cmd[i:end_sub])
+                        i = end_sub
                         continue
                     if dc == "`":
                         end_bt = _scan_backtick(cmd, i)
                         if end_bt is None:
                             return None
                         buf.append(cmd[i:end_bt])
-                        word_has_expansion = True
                         i = end_bt
                         continue
                     buf.append(dc)
@@ -295,23 +325,12 @@ def _lex(cmd: str) -> list[_LexItem] | None:
                 i += 2
                 continue
 
-            if c == "$":
-                if i + 1 < n and cmd[i + 1] == "(":
-                    end_sub = _scan_command_subst(cmd, i)
-                    if end_sub is None:
-                        return None
-                    buf.append(cmd[i:end_sub])
-                    word_has_expansion = True
-                    i = end_sub
-                    continue
-                if i + 1 < n and (
-                    cmd[i + 1].isalpha()
-                    or cmd[i + 1] in ("_", "{", "?", "!", "$", "@", "*", "#")
-                    or cmd[i + 1].isdigit()
-                ):
-                    word_has_expansion = True
-                buf.append(c)
-                i += 1
+            if c == "$" and i + 1 < n and cmd[i + 1] == "(":
+                end_sub = _scan_command_subst(cmd, i)
+                if end_sub is None:
+                    return None
+                buf.append(cmd[i:end_sub])
+                i = end_sub
                 continue
 
             if c == "`":
@@ -319,7 +338,6 @@ def _lex(cmd: str) -> list[_LexItem] | None:
                 if end_bt is None:
                     return None
                 buf.append(cmd[i:end_bt])
-                word_has_expansion = True
                 i = end_bt
                 continue
 
@@ -327,24 +345,23 @@ def _lex(cmd: str) -> list[_LexItem] | None:
             i += 1
 
         if buf or word_had_quote:
-            items.append(
-                _LexItem(
-                    kind="WORD",
-                    text="".join(buf),
-                    has_expansion=word_has_expansion,
-                )
-            )
+            word_text: str = "".join(buf)
+            if awaiting_heredoc_strip is not None:
+                pending_heredocs.append((word_text, awaiting_heredoc_strip))
+                awaiting_heredoc_strip = None
+            items.append(_LexItem(kind="WORD", text=word_text))
 
+    if awaiting_heredoc_strip is not None or pending_heredocs:
+        return None
     return items
 
 
 def parse_shell_segments(command_line: str) -> tuple[ShellSegment, ...] | None:
     """Parse a POSIX shell command line into simple command segments.
 
-    Returns None when quotes, escapes, or substitutions are syntactically unbalanced.
-    Never splits on operators inside single/double quotes, backslash escapes, or
-    $(...) / `...` substitutions. Marks has_background_op=True only for standalone '&'
-    (not '&&' or fd redirects like '2>&1', '>&2', '&>').
+    Returns None when quotes, escapes, substitutions, or heredocs are unbalanced.
+    Skips heredoc bodies and never splits on operators inside quotes, escapes, or
+    $(...) / `...` substitutions.
     """
     if not command_line or not command_line.strip():
         return ()
@@ -356,34 +373,26 @@ def parse_shell_segments(command_line: str) -> tuple[ShellSegment, ...] | None:
     segments: list[ShellSegment] = []
     cur_words: list[str] = []
     cur_env: list[tuple[str, str]] = []
-    cur_redirect: bool = False
-    cur_expansion: bool = False
-    connector_before: str = ""
+    cur_stdout_redirect: bool = False
     pipeline_idx: int = 0
     expect_redir_target: bool = False
 
     def flush(trailing_op: str) -> None:
-        nonlocal cur_words, cur_env, cur_redirect, cur_expansion, connector_before, pipeline_idx
-        has_bg: bool = trailing_op == "&"
-        if cur_words or cur_env or cur_redirect or has_bg:
+        nonlocal cur_words, cur_env, cur_stdout_redirect, pipeline_idx
+        if cur_words or cur_env or cur_stdout_redirect:
             segments.append(
                 ShellSegment(
                     tokens=tuple(cur_words),
                     env_assignments=tuple(cur_env),
                     pipeline_index=pipeline_idx,
-                    connector_before=connector_before,
-                    has_redirect=cur_redirect,
-                    has_expansion=cur_expansion,
-                    has_background_op=has_bg,
+                    has_stdout_redirect=cur_stdout_redirect,
                 )
             )
             if trailing_op != "|":
                 pipeline_idx += 1
         cur_words = []
         cur_env = []
-        cur_redirect = False
-        cur_expansion = False
-        connector_before = trailing_op
+        cur_stdout_redirect = False
 
     for item in items:
         if item.kind == "OP":
@@ -392,13 +401,11 @@ def parse_shell_segments(command_line: str) -> tuple[ShellSegment, ...] | None:
             continue
 
         if item.kind == "REDIR":
-            cur_redirect = True
+            if item.text in _STDOUT_FILE_REDIRS:
+                cur_stdout_redirect = True
             expect_redir_target = True
             continue
 
-        # item.kind == "WORD"
-        if item.has_expansion:
-            cur_expansion = True
         if expect_redir_target:
             expect_redir_target = False
             continue

@@ -255,6 +255,22 @@ class TestHookDispatcher(unittest.TestCase):
             )
             self.assertEqual(trim_res, {"decision": "allow", "overwrite": {"StartLine": 91}})
 
+            # Compound shell sed read denied by shell_command_guard before wait normalization
+            sed_res = hook_dispatcher.dispatch_pre_tool_use(
+                {
+                    "conversationId": "conv-trim",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": f"sed -n '1,10p' {big_file}; echo done",
+                            "WaitMsBeforeAsync": 500,
+                        },
+                    },
+                }
+            )
+            self.assertEqual(sed_res.get("decision"), "deny")
+            self.assertNotIn("overwrite", sed_res)
+
             # Allowed run_command gets WaitMsBeforeAsync + NotificationTimeoutSeconds overwritten
             ok_cmd = hook_dispatcher.dispatch_pre_tool_use(
                 {
