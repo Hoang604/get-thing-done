@@ -80,5 +80,6 @@ Configure this repository to render and install GTD skills, plugins, and global 
    - Enabled and disabled capabilities.
    - Any skills skipped due to disabled capabilities.
    - The command to install for this harness (`./install.sh --harness <id>`).
+   - Optional next step: point the user to `harnesses/hooks/index.md` if they want to port runtime hooks (e.g., `critical-instructions`, `context-budget`, `read-file-guard`, `shell-command-guard`) in a separate follow-up.
 
 *Completion criterion*: `--validate` exits `0`, dry-run preview files across all applicable tiers have been read and verified free of rendering defects, `python3 -m unittest tests/test_render_harness.py` passes, temporary preview output is removed, and the summary is delivered.
