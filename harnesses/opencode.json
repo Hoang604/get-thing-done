@@ -1,0 +1,47 @@
+{
+  "id": "opencode",
+  "display_name": "OpenCode",
+  "install": {
+    "skills_dir": "~/.config/opencode/skills",
+    "plugins_mode": "flatten_enabled",
+    "plugins_dir": null,
+    "rules_file": "~/.config/opencode/AGENTS.md"
+  },
+  "frontmatter": {
+    "strip_keys": [],
+    "rename_keys": {}
+  },
+  "capabilities": {
+    "interactive_question_tool": true,
+    "subagents": true,
+    "subagent_messaging": true,
+    "timers": false,
+    "artifacts_ui": false,
+    "compaction_hooks": false,
+    "worktree_guard_hook": false
+  },
+  "translations": {
+    "tool.read_file": "`read`",
+    "tool.write_file": "`write`",
+    "tool.edit_file": "`edit`",
+    "tool.run_command": "`shell`",
+    "tool.write_file_overwrite": "(`write` first, `edit` or `write` on updates)",
+    "tool.write_file_overwrite_flag": "(`write` overwrites the whole file)",
+    "interaction.question_tool": "`question`",
+    "interaction.ask_user": "call `question`",
+    "interaction.ask_multi_select": "`multiple: true`",
+    "interaction.ask_tabs_spec": "Use `questions: [...]` with fields `multiple` (`false` for Tabs 1–3, `true` for Tab 4), `header`, `question`, and `options` (`label`/`description`).",
+    "paths.global_rules": "`~/.config/opencode/AGENTS.md`/`AGENTS.md`",
+    "paths.artifact_dir": ".gtd",
+    "paths.scratch_dir": "/tmp/opencode",
+    "paths.conversation_dir": ".gtd/<conversation-id>",
+    "paths.subagent_dir": ".gtd/<conversation-id>",
+    "paths.review_contract_fallback": "`~/.config/opencode/skills/code-review/review-contract.md`",
+    "subagent.self_type": "`general`",
+    "subagent.invoke_tool": "`subagent`",
+    "subagent.spawn_self_inline": "`subagent` with `agent: \"general\"` and the inherited model",
+    "subagent.spawn_self_param_line": "**agent**: `general`",
+    "subagent.send_message_tool": "`subagent_manage`",
+    "subagent.manage_tool": "`subagent_manage`"
+  }
+}
