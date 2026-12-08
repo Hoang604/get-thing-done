@@ -12,6 +12,7 @@ emit_context() {
 
 case "$event" in
   PostModelRequest)
+    python3 "$(dirname "$0")/loop_hook.py" record <<<"$input" >/dev/null
     python3 "$tracker" record <<<"$input" >/dev/null
     exit 0
     ;;
@@ -20,11 +21,8 @@ case "$event" in
     action=$(jq -r '.action' <<<"$decision")
     case "$action" in
       deny)
-        pct=$(jq -r '.percentage' <<<"$decision")
-        current=$(jq -r '.current_tokens' <<<"$decision")
-        limit=$(jq -r '.limit' <<<"$decision")
-        message="DEFERRED FOR 1 STEP (context at ${pct}%: ${current}/${limit} tokens): This read/search call is paused for this single step so you can persist in-hand work to disk first. The budget guard unlocks on the very next step—immediately re-dispatch this call as soon as your persist tool call returns, without outputting \`<summary>\` or ending your turn."
-        jq -n --arg msg "$message" '{hookSpecificOutput:{permissionDecision:"deny",permissionDecisionReason:$msg,additionalContext:$msg}}'
+        message=$(jq -r '.reason' <<<"$decision")
+        jq -n --arg event "$event" --arg msg "$message" '{hookSpecificOutput:{hookEventName:$event,permissionDecision:"deny",permissionDecisionReason:$msg,additionalContext:$msg}}'
         exit 0
         ;;
       warn)
@@ -33,8 +31,8 @@ case "$event" in
         limit=$(jq -r '.limit' <<<"$decision")
         message=$(cat <<EOF
 <critical_instructions>
-Context usage is at ${pct}% (${current} / ${limit} tokens). THIS IS A BUDGET WARNING, NOT A COMPACTION PROMPT.
-Auto-compaction triggers ONLY when your subsequent tool calls push tokens past 100% capacity mid-loop. Stopping tool calls or writing \`<summary>\` now freezes token growth below 100% and halts execution without compacting:
+Context usage is at ${pct}% (${current} / ${limit} tokens) of the configured compaction threshold. THIS IS A CHECKPOINT WARNING, NOT A COMPACTION PROMPT.
+Persist settled edits, plan state, and decisions to disk, then continue the remaining work without stopping for a summary:
 1. **One-Time Notification Only**: Notify the user at most ONCE in this entire pre-compaction cycle (in one sentence, in their language, right now) that context is at ${pct}%. NEVER repeat, re-announce, or mention context percentage or save status again on any subsequent tool step or turn.
 2. **When context holds settled file edits or ledger/artifact updates not yet written to disk**: In your single one-sentence notice, state that you are saving \`<file>\` first before continuing \`<next action>\`; dispatch only those write/edit tool calls in this step, and on the very next step after they return, immediately and silently dispatch the tool calls for \`<next action>\` without repeating the context notice and without outputting \`<summary>\` or stopping.
 3. **When all settled changes are already on disk and further task steps remain**: After your single one-sentence notice (if not already sent), immediately dispatch the next tool calls for the current task step now and silently keep dispatching tool calls on every following step until the harness wipes the turn for compaction.
@@ -62,7 +60,20 @@ EOF
     python3 "$tracker" compact <<<"$input" >/dev/null
     ;;
   UserPromptSubmit)
-    python3 "$tracker" prompt <<<"$input" >/dev/null
+    python3 "$(dirname "$0")/loop_hook.py" prompt <<<"$input" >/dev/null
+    action=$(python3 "$tracker" prompt <<<"$input")
+    [[ "$action" == "inject" ]] || exit 0
+    ;;
+  Stop)
+    decision=$(python3 "$tracker" stop <<<"$input")
+    if [[ $(jq -r '.decision // empty' <<<"$decision") == "block" ]]; then
+      printf '%s\n' "$decision"
+      exit 0
+    fi
+    decision=$(python3 "$(dirname "$0")/loop_hook.py" stop <<<"$input")
+    [[ $(jq -r '.decision // empty' <<<"$decision") == "block" ]] || exit 0
+    printf '%s\n' "$decision"
+    exit 0
     ;;
   *)
     exit 0

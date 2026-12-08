@@ -11,6 +11,17 @@
             "statusMessage": "Reloading critical instructions after compaction"
           }
         ]
+      },
+      {
+        "matcher": "^(startup|resume|clear|compact|fork)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/decision_harvester.py\" session",
+            "timeout": 15,
+            "statusMessage": "Syncing decision index"
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -21,6 +32,16 @@
             "command": "bash \"${CODEX_HOME:-$HOME/.codex}/hooks/critical_instructions.sh\"",
             "timeout": 15,
             "statusMessage": "Loading critical instructions"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/decision_harvester.py\" prompt",
+            "timeout": 15,
+            "statusMessage": "Checking pending decisions"
           }
         ]
       }
@@ -58,6 +79,28 @@
             "command": "bash \"${CODEX_HOME:-$HOME/.codex}/hooks/critical_instructions.sh\"",
             "timeout": 15,
             "statusMessage": "Checking critical instruction interval"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/decision_harvester.py\" post",
+            "timeout": 15,
+            "statusMessage": "Tracking decision file changes"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CODEX_HOME:-$HOME/.codex}/hooks/critical_instructions.sh\"",
+            "timeout": 15,
+            "statusMessage": "Checking for premature summaries"
           }
         ]
       }
