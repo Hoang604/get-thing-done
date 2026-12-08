@@ -21,7 +21,7 @@ Rule a site `amend` only when all four viability gates hold from the plan and in
 
 ## Milestone Derivation & Anchor
 
-For each milestone containing any site governed by the invariants above, inspect the relevant code with {{tool.read_file}} and emit one individual ruling per site while holding the other sites fixed—ruling `no change` (citing the failing viability gate or existing guard) or `amend` (citing the violated invariant and the exact plan change required). Record the rulings in `#### Security Rulings` inside that milestone following the anchor below, and update every affected section of the active plan strictly from the `amend` rulings.
+For each milestone containing any site governed by the invariants above, inspect the relevant code with {{tool.read_file}} and emit one individual ruling per site while holding the other sites fixed—ruling `no change` (citing the failing viability gate or existing guard) or `amend` (citing the violated invariant and the exact plan change required). Record the rulings in `#### Security Rulings` inside that milestone following the anchor below, and update every affected section of the active plan strictly from the `amend` rulings using {{tool.edit_file}} rather than overwriting with {{tool.write_file}} (overwrite with {{tool.write_file}} only when the increment rebuilds the plan from scratch).
 
 ```markdown
 #### Security Rulings

@@ -13,7 +13,7 @@ Evaluate every concrete site in each affected milestone against four independent
 
 ## Milestone Derivation & Anchor
 
-For each milestone containing any site governed by the principles above, inspect the relevant code with {{tool.read_file}} and emit one individual ruling per site while holding the other sites fixed—stating the inferred operating regime that governs it, whether the current plan yields `no change` (with the structural guarantee already closing it) or `amend` (with the exact change applied to the plan). Record the rulings in `#### Perf Rulings` inside that milestone following the anchor below, and update every affected section of the active plan strictly from the `amend` rulings.
+For each milestone containing any site governed by the principles above, inspect the relevant code with {{tool.read_file}} and emit one individual ruling per site while holding the other sites fixed—stating the inferred operating regime that governs it, whether the current plan yields `no change` (with the structural guarantee already closing it) or `amend` (with the exact change applied to the plan). Record the rulings in `#### Perf Rulings` inside that milestone following the anchor below, and update every affected section of the active plan strictly from the `amend` rulings using {{tool.edit_file}} rather than overwriting with {{tool.write_file}} (overwrite with {{tool.write_file}} only when the increment rebuilds the plan from scratch).
 
 ```markdown
 #### Perf Rulings
