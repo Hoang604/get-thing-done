@@ -40,13 +40,13 @@ Enforces 4 context-hygiene and file-integrity guarantees per conversation compac
 - **Exemptions (always allow / skip tracking):**
   - Conversation artifact directories (`~/.gemini/antigravity*/brain/<conv>/...`, **excluding** `.system_generated/` spill outputs).
   - Non-existent, empty (`size == 0`), `> 10 MB`, or binary files (23 binary extensions + `\x00` in first 8,192 bytes).
-  - `write_file` with `Append: true`.
+  - `write_file` with `Append: true` or targeting a canonical path inside a `.gtd/` directory (`PreToolUse` read-before-overwrite/staleness exempt; `PostToolUse` fingerprint refresh, `read_file` dedup, and `edit_file` staleness still apply).
   - `read_file` with `ByteOffset > 0` (exempt from dedup tracking, but still checked by JSON spill guard).
   - Files in `unblocked_files` bypass read dedup/trimming (still tracked for edit staleness).
 
 ### `PreToolUse` Rules
 1. **`write_file` / `edit_file`:**
-   - Skip if `Append: true` or file does not exist / is binary.
+   - Skip if `Append: true`, `write_file` inside `.gtd/`, or file does not exist / is binary.
    - If file is **not** tracked in `state.files`:
      - `write_file` → **DENY** (`read <target> before overwriting existing file in this context window`).
      - `edit_file` → **ALLOW**.

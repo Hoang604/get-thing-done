@@ -210,6 +210,10 @@ def _is_artifact_path(target: Path, payload: dict[str, object]) -> bool:
     return False
 
 
+def _is_gtd_path(target: Path) -> bool:
+    return ".gtd" in target.parent.parts
+
+
 def _is_json_document(raw_text: str, size_bytes: int) -> bool:
     stripped: str = raw_text.lstrip()
     if not stripped or stripped[0] not in ("{", "["):
@@ -713,7 +717,9 @@ def evaluate_pre_tool_use(
         return {"decision": "allow"}
 
     if tool_name in ("edit_file", "write_file"):
-        if tool_name == "write_file" and args_obj.get("Append") is True:
+        if tool_name == "write_file" and (
+            args_obj.get("Append") is True or _is_gtd_path(target)
+        ):
             return {"decision": "allow"}
         conv_id_mut: object = payload.get("conversationId")
         if not isinstance(conv_id_mut, str) or not conv_id_mut.strip():

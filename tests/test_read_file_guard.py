@@ -48,6 +48,7 @@ class TestReadFileGuard(unittest.TestCase):
         conv_id: str | None = None,
         transcript: Path | None = None,
         step_idx: int | None = None,
+        workspace_paths: list[str] | None = None,
     ) -> dict[str, object]:
         payload: dict[str, object] = {
             "conversationId": self.conv_id if conv_id is None else conv_id,
@@ -56,6 +57,8 @@ class TestReadFileGuard(unittest.TestCase):
         }
         if step_idx is not None:
             payload["stepIdx"] = step_idx
+        if workspace_paths is not None:
+            payload["workspacePaths"] = workspace_paths
         return evaluate_pre_tool_use(
             payload, state_dir=self.state_dir, compact_state_dir=self.compact_dir
         )
@@ -861,6 +864,89 @@ class TestReadFileGuard(unittest.TestCase):
                         ).get("decision"),
                         "deny",
                     )
+
+    def test_gtd_directory_allows_unread_and_stale_write_file_while_preserving_read_dedup_and_edit_staleness(
+        self,
+    ) -> None:
+        direct_gtd: Path = self._make_lines_file(".gtd/config.yml", 10)
+        nested_gtd: Path = self._make_lines_file(".gtd/review/run-1/report.md", 10)
+        worktree_gtd: Path = self._make_lines_file(".worktrees/feat/.gtd/proposal.md", 10)
+        self._make_lines_file(".gtd/relative_note.md", 10)
+
+        for raw_path, ws_paths in (
+            (str(direct_gtd), None),
+            (str(nested_gtd), None),
+            (str(worktree_gtd), None),
+            (".gtd/relative_note.md", [str(self.root)]),
+        ):
+            with self.subTest(path=raw_path):
+                self.assertEqual(
+                    self._pre(
+                        {"Path": raw_path, "Content": "fresh\n", "Overwrite": True},
+                        tool_name="write_file",
+                        workspace_paths=ws_paths,
+                    ),
+                    {"decision": "allow"},
+                )
+
+        self._post({"Path": str(nested_gtd), "StartLine": 1, "EndLine": 10})
+        self.assertEqual(
+            self._pre({"Path": str(nested_gtd), "StartLine": 1, "EndLine": 10}).get("decision"),
+            "deny",
+        )
+
+        nested_gtd.write_text("externally modified\n", encoding="utf-8")
+        self.assertEqual(
+            self._pre(
+                {"Path": str(nested_gtd), "Content": "overwritten\n", "Overwrite": True},
+                tool_name="write_file",
+            ),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(nested_gtd)}, tool_name="edit_file").get("decision"),
+            "deny",
+        )
+
+        nested_gtd.write_text("written by agent\n", encoding="utf-8")
+        self._post({"Path": str(nested_gtd)}, tool_name="write_file")
+        self.assertEqual(
+            self._pre({"Path": str(nested_gtd), "StartLine": 1, "EndLine": 1}),
+            {"decision": "allow"},
+        )
+        self.assertEqual(
+            self._pre({"Path": str(nested_gtd)}, tool_name="edit_file"),
+            {"decision": "allow"},
+        )
+
+    def test_gtd_write_bypass_still_guards_traversals_symlinks_collisions_and_dot_gtd_file(
+        self,
+    ) -> None:
+        gtd_dir: Path = self.root / ".gtd"
+        gtd_dir.mkdir(parents=True, exist_ok=True)
+        outside_target: Path = self._make_lines_file("src/target.py", 10)
+        traversal_path: str = os.path.join(str(gtd_dir), "..", "src", "target.py")
+        escape_symlink: Path = gtd_dir / "escape.py"
+        escape_symlink.symlink_to(outside_target)
+        prefix_collision: Path = self._make_lines_file(".gtd_backup/note.md", 10)
+        suffix_collision: Path = self._make_lines_file("my.gtd/note.md", 10)
+        literal_dot_gtd_file: Path = self._make_lines_file("src/.gtd", 10)
+
+        for raw_target in (
+            traversal_path,
+            str(escape_symlink),
+            str(prefix_collision),
+            str(suffix_collision),
+            str(literal_dot_gtd_file),
+        ):
+            with self.subTest(target=raw_target):
+                self.assertEqual(
+                    self._pre(
+                        {"Path": raw_target, "Content": "x\n", "Overwrite": True},
+                        tool_name="write_file",
+                    ).get("decision"),
+                    "deny",
+                )
 
 
 if __name__ == "__main__":
