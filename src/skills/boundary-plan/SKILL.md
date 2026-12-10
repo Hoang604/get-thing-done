@@ -49,21 +49,15 @@ Reuse of what the system already has is governed by Minimal System Entropy above
 
 ### Domain References
 
-Read every matching reference file below before starting Section 1 whenever the request exposes its domain, and immediately during Section 1 whenever codebase discovery exposes a matching domain, incorporating its rules into Section 1 before advancing to Section 2. Loaded references may modify or extend the baseline plan structure in Sections 2–4, and every requirement they specify becomes part of the plan's Completion Criterion while unoverridden rules in this skill remain in force. Never infer a reference's rules from its filename or trigger line without reading the file.
+Read every matching reference file below before starting Section 1 whenever the request exposes its domain, and immediately during Section 1 whenever codebase discovery exposes a matching domain, incorporating its rules into Section 1 before advancing to Section 2. Loaded references may modify or extend the baseline plan structure in Sections 2–4, and every requirement they specify becomes part of the plan's Completion Criterion while unoverridden rules in this skill remain in force.
 
-**When** the system under design or modification involves realtime multi-user sync, collaborative editing, or stateful rooms, read `references/realtime-sync.md` to govern that domain.
-
-**When** the system under design or modification involves e-commerce checkout, payments, or refunds, read `references/ecommerce-payment.md` to govern that domain.
-
-**When** the system under design or modification involves concurrent database writes/transactions, distributed locks, pagination, or live schema migrations, read `references/persistence-concurrency-migrations.md` to govern that domain.
-
-**When** the system under design or modification involves authentication, sessions/cookies, or token/OAuth/OIDC flows, read `references/auth-session-oauth.md` to govern that domain.
-
-**When** the system under design or modification involves HTTP APIs, outbound HTTP calls, load shedding, external URL fetching, or webhooks, read `references/http-api-outbound-webhooks.md` to govern that domain.
-
-**When** the system under design or modification involves background jobs, transactional outboxes, or async queues/workers, read `references/async-jobs-outbox.md` to govern that domain.
-
-**When** the system under design or modification involves HTTP/CDN caching or application/distributed caches, read `references/caching-http-freshness.md` to govern that domain.
+**When** multiple clients or local replicas must stay synchronized in realtime on shared state, read `references/realtime-sync.md`
+**When** the system under design or modification collects, settles, or reverses customer payments, read `references/ecommerce-payment.md`
+**When** the system under design or modification involves concurrent database writes/transactions, distributed locks, pagination, or live schema migrations, read `references/persistence-concurrency-migrations.md`
+**When** the system under design or modification involves authentication, sessions/cookies, or token/OAuth/OIDC flows, read `references/auth-session-oauth.md`
+**When** the system under design or modification involves HTTP APIs, outbound HTTP calls, load shedding, external URL fetching, or webhooks, read `references/http-api-outbound-webhooks.md`
+**When** the system under design or modification involves background jobs, transactional outboxes, or async queues/workers, read `references/async-jobs-outbox.md`
+**When** the system under design or modification involves HTTP/CDN caching or application/distributed caches, read `references/caching-http-freshness.md`
 
 ---
 
