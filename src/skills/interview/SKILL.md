@@ -1,6 +1,6 @@
 ---
 name: interview
-description: Read before acting or asking the user clarifying questions whenever a request is underspecified, leaves multiple valid paths open, or conflicts with the workspace, or when the user asks for an interview.
+description: Read before acting or asking the user questions whenever a request leaves multiple valid paths open, conflicts with the workspace, or calls for co-designing a specification through an interview.
 ---
 
 **When** the request introduces or alters stateful software behavior or responsibility boundaries across software modules, read `references/system-design.md`.
