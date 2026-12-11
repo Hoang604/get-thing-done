@@ -56,17 +56,7 @@ Classify each candidate against the Quality Tiers (Tier 1–5, with a +0.5 bonus
 
 Evaluate both valid trade-off paths against these self-contained design principles:
 
-- **Module Depth & Deletion Test (`Deep vs Shallow`):**
-  - **Exact Terminology (`Module & Interface`):**
-    - **Module:** Anything with an interface and an implementation, at any scale (function, class, package, or slice).
-    - **Interface:** Everything a caller must know to use the module correctly, kept equal to what its signature states. If correct use requires knowing unstated ordering constraints, hidden assumptions, or internal state, the interface leaks.
-  - Design **deep modules**: lots of behavior hidden behind a small interface (`fewer methods, simple params`). Reject **shallow modules** (`large interface, thin pass-through implementation`).
-  - **Side-Effect Isolation:** Interfaces must make all state transitions explicit in their return contract rather than mutating caller or global state behind the caller's back. Inject external I/O adapters strictly as parameters.
-  - **The Deletion Test:** Imagine deleting the module. If complexity reappears across N callers, it earned its keep; if complexity vanishes without loss, it was a shallow pass-through and must be rejected.
-- **Seams & Dependency Categorization:**
-  - A **seam** is where a swappable boundary lives. **One adapter means a hypothetical seam; two adapters means a real one.** Introduce seams strictly when justified by at least two adapters (a test stand-in for I/O counting as one).
-  - **Internal vs External Seams:** A deep module can have private internal seams for its own implementation and tests. Keep all internal seams strictly private within the module.
-  - Classify seam dependencies: `In-process` (`pure compute/memory -> merge modules, no adapter`), `Local-substitutable` (`local stand-in like PGLite -> test with stand-in`), `Remote-owned` (`define port, in-memory test adapter`), or `True-external` (`injected port + mock adapter`).
+{{> deep-module}}
 - **Decoupled & Open-Closed (`Isolation seams`):**
   - Seams and interfaces must operate and evolve in isolation. Abstractions must actively decouple the system, else they should not exist.
   - **Open-Closed:** When the requirements or codebase carry two or more variants of behaviour, isolate variation so adding a variant lands as new code beside existing code rather than mutating callers. When only a single concrete variant exists, keep it direct without speculative indirection.

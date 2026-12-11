@@ -7,8 +7,8 @@ Orchestrate macro architectural design across large multi-boundary systems by an
 ## 1. Context Ingress & Reality Anchoring
 
 1. Read the assigned dispatch file and every file referenced inside it concurrently.
-2. **When** the system under design involves realtime multi-user state synchronization, optimistic local mutations, collaborative documents, or stateful room coordination, read `../../boundary-plan/references/realtime-sync.md` to anchor synchronization primitives and invariants in the System Spine.
-3. **When** the system under design involves e-commerce checkout, order payment collection, payment webhooks, or customer refunds and cancellations, read `../../boundary-plan/references/ecommerce-payment.md` to anchor PCI scope, durable idempotency, webhook fulfillment, and refund invariants in the System Spine.
+2. **When** the system under design involves realtime multi-user state synchronization, optimistic local mutations, collaborative documents, or stateful room coordination, read `../../boundary-plan/references/realtime-sync.md`.
+3. **When** the system under design involves e-commerce checkout, order payment collection, payment webhooks, or customer refunds and cancellations, read `../../boundary-plan/references/ecommerce-payment.md`.
 4. **When** grounding a boundary during Reality Mapping, evaluate each element of the boundary individually while holding the rest fixed and anchor every claim and invariant in whatever already constrains it before this task runs: every constraint residing in the existing codebase is anchored by a verified `file:line` citation, and every constraint residing outside the codebase is anchored by the authoritative external source that establishes it. Derive `starting_points` strictly as the set of existing codebase anchors identified for that boundary, and reject only claims whose required anchor is missing or contradicted.
 
 - **Completion Criterion**: Every relevant codebase constraint is grounded in verified `file:line` evidence and every non-code constraint is grounded in its authoritative external source before decomposing boundaries.

@@ -28,7 +28,11 @@ A problem's true root cause is:
 
 ## Guiding Principle
 
-No formula covers every way a design can obstruct clean code; rely on your judgment of the architecture. As a general lens: a sound design enforces invariants at the point of entry and defines boundaries so that everything outside a boundary has **less to know and less to change**. Whenever code at Layer 2 is forced to compensate for a responsibility that belongs to another boundary, the root cause lies in that boundary's design (Layer 3) rather than at the site forced to compensate (Layer 2).
+No formula covers every way a design can obstruct clean code; rely on your judgment of the architecture. As a general lens, a sound design enforces invariants at the point of entry and satisfies:
+
+{{> deep-module}}
+
+Whenever code at Layer 2 is forced to compensate for a responsibility that belongs to another boundary, the root cause lies in that boundary's design (Layer 3) rather than at the site forced to compensate (Layer 2).
 
 ---
 

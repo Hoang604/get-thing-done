@@ -492,6 +492,203 @@ class TestRenderHarness(unittest.TestCase):
             # Repo-local .agents/skills/add-harness must NEVER be copied to $HOME/.agents.
             self.assertFalse((fake_home / ".agents").exists())
 
+    def test_render_template_expands_partials_with_indentation_nesting_and_capability_gating(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema = rh.load_schema(_write_json(tmp_path / "schema.json", _minimal_schema_dict()))
+            harness = rh.load_harness(
+                _write_json(tmp_path / "demo.json", _minimal_harness_dict("demo")),
+                schema,
+            )
+            partials = {
+                "inner": "inner-val via {{tool.read_file}}",
+                "outer": "- first-line\n- second-line: {{> inner}}",
+                "gated": "needs {{timer.schedule_tool}}",
+            }
+            template = (
+                "---\nname: sample\ndescription: d\n---\n"
+                "1. Header\n"
+                "   {{> outer}}\n"
+                "Inline: {{> inner}}.\n"
+                "{{#if cap.timers}}\n"
+                "{{> gated}}\n"
+                "{{/if}}\n"
+            )
+            rendered = rh.render_template(
+                template, harness, schema, "sample.md", partials=partials
+            )
+            self.assertIn("   - first-line\n   - second-line: inner-val via `Read`", rendered)
+            self.assertIn("Inline: inner-val via `Read`.", rendered)
+            self.assertNotIn("needs ", rendered)
+            self.assertNotIn("{{>", rendered)
+
+            ungated = "---\nname: sample\ndescription: d\n---\n{{> gated}}\n"
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template(ungated, harness, schema, "ungated.md", partials=partials)
+
+    def test_render_template_rejects_unknown_cyclic_malformed_and_frontmatter_partials(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema = rh.load_schema(_write_json(tmp_path / "schema.json", _minimal_schema_dict()))
+            harness = rh.load_harness(
+                _write_json(tmp_path / "demo.json", _minimal_harness_dict("demo")),
+                schema,
+            )
+
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template("{{> missing}}\n", harness, schema, "missing.md", partials={})
+
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template(
+                    "{{> a}}\n",
+                    harness,
+                    schema,
+                    "cycle.md",
+                    partials={"a": "{{> b}}", "b": "{{> a}}"},
+                )
+
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template(
+                    "{{> self}}\n",
+                    harness,
+                    schema,
+                    "self.md",
+                    partials={"self": "{{> self}}"},
+                )
+
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template(
+                    "{{> Bad Name}}\n", harness, schema, "malformed.md", partials={"ok": "body"}
+                )
+
+            with self.assertRaises(rh.ValidationError):
+                rh.render_template(
+                    "---\nname: fm\ndescription: {{> ok}}\n---\nBody\n",
+                    harness,
+                    schema,
+                    "fm.md",
+                    partials={"ok": "body"},
+                )
+
+    def test_validate_sources_enforces_partial_directory_and_standalone_partial_invariants(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema = rh.load_schema(_write_json(tmp_path / "schema.json", _minimal_schema_dict()))
+
+            def _make_base(label: str, body: str = "Body\n") -> Path:
+                src_dir = tmp_path / label
+                skill_md = src_dir / "skills" / "alpha" / "SKILL.md"
+                skill_md.parent.mkdir(parents=True)
+                skill_md.write_text(f"---\nname: alpha\ndescription: d\n---\n{body}", encoding="utf-8")
+                (src_dir / "partials").mkdir(parents=True)
+                return src_dir
+
+            bad_fm = _make_base("bad_fm")
+            (bad_fm / "partials" / "p.md").write_text("---\na: b\n---\nBody\n", encoding="utf-8")
+            with self.assertRaises(rh.ValidationError):
+                rh.validate_sources(bad_fm, schema)
+
+            bad_empty = _make_base("bad_empty")
+            (bad_empty / "partials" / "p.md").write_text("   \n\n", encoding="utf-8")
+            with self.assertRaises(rh.ValidationError):
+                rh.validate_sources(bad_empty, schema)
+
+            bad_name = _make_base("bad_name")
+            (bad_name / "partials" / "BadName.md").write_text("ok\n", encoding="utf-8")
+            with self.assertRaises(rh.ValidationError):
+                rh.validate_sources(bad_name, schema)
+
+            bad_ext = _make_base("bad_ext")
+            (bad_ext / "partials" / "note.txt").write_text("ok\n", encoding="utf-8")
+            with self.assertRaises(rh.ValidationError):
+                rh.validate_sources(bad_ext, schema)
+
+            bad_unused = _make_base("bad_unused")
+            (bad_unused / "partials" / "unused.md").write_text("{{tool.unknown}}\n", encoding="utf-8")
+            with self.assertRaises(rh.ValidationError):
+                rh.validate_sources(bad_unused, schema)
+
+            good = _make_base("good", body="{{> valid}}\n")
+            (good / "partials" / "valid.md").write_text("Use {{tool.read_file}}.\n", encoding="utf-8")
+            rh.validate_sources(good, schema)
+
+    def test_render_harness_and_cli_validate_expand_partials_across_skills_plugins_and_rules(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harnesses_dir = tmp_path / "harnesses"
+            schema_path = _write_json(harnesses_dir / "schema.json", _minimal_schema_dict())
+            manifest_path = _write_json(
+                harnesses_dir / "demo.json",
+                _minimal_harness_dict(
+                    "demo",
+                    plugins_mode="native",
+                    plugins_dir="~/.demo/plugins",
+                    rules_file="~/.demo/RULES.md",
+                ),
+            )
+            schema = rh.load_schema(schema_path)
+            harness = rh.load_harness(manifest_path, schema)
+
+            src_dir = tmp_path / "src"
+            (src_dir / "partials").mkdir(parents=True)
+            (src_dir / "partials" / "shared.md").write_text(
+                "- shared-line-1\n- shared-line-2 via {{tool.read_file}}\n",
+                encoding="utf-8",
+            )
+            core_skill = src_dir / "skills" / "core" / "SKILL.md"
+            core_skill.parent.mkdir(parents=True)
+            core_skill.write_text(
+                "---\nname: core\ndescription: c\n---\n{{> shared}}\n", encoding="utf-8"
+            )
+            plugin_dir = src_dir / "plugins" / "pack"
+            _write_json(plugin_dir / "plugin.json", {"name": "pack"})
+            plug_skill = plugin_dir / "skills" / "plug" / "SKILL.md"
+            plug_skill.parent.mkdir(parents=True)
+            plug_skill.write_text(
+                "---\nname: plug\ndescription: p\n---\n{{> shared}}\n", encoding="utf-8"
+            )
+            rules_md = src_dir / "rules" / "global.md"
+            rules_md.parent.mkdir(parents=True)
+            rules_md.write_text("1. Rule\n   {{> shared}}\n", encoding="utf-8")
+
+            rc = rh.main(
+                [
+                    "--src-dir",
+                    str(src_dir),
+                    "--harnesses-dir",
+                    str(harnesses_dir),
+                    "--validate",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+            fake_home = tmp_path / "home"
+            rh.render_harness(src_dir, harness, schema, home_dir=fake_home)
+
+            expected = "- shared-line-1\n- shared-line-2 via `Read`"
+            core_out = (fake_home / ".demo/skills/core/SKILL.md").read_text(encoding="utf-8")
+            plug_out = (fake_home / ".demo/plugins/pack/skills/plug/SKILL.md").read_text(
+                encoding="utf-8"
+            )
+            rules_out = (fake_home / ".demo/RULES.md").read_text(encoding="utf-8")
+
+            self.assertIn(expected, core_out)
+            self.assertIn(expected, plug_out)
+            self.assertIn(
+                "   - shared-line-1\n   - shared-line-2 via `Read`",
+                rules_out,
+            )
+            for out in (core_out, plug_out, rules_out):
+                self.assertNotIn("{{>", out)
+
 
 if __name__ == "__main__":
     unittest.main()

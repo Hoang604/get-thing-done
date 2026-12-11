@@ -16,13 +16,13 @@ description: Design, build, modify, and review user interfaces across content se
 Execute the following 4 steps in order:
 
 1. **Establish run mode and active references**: Fix whether the run builds/modifies UI or reviews UI read-only, and apply *Precedence* above.
-   - **When** modifying an existing codebase or reviewing an interface or diff, read `references/codebase-and-review.md` to inventory project conventions, expand diff blast radius, and format the review report.
-   - **When** creating a new color palette, wide-gamut gradient, dark mode, or `prefers-contrast` theme, read `references/color-and-themes.md` to construct OKLCH ramps, sRGB fallbacks, and theme overrides.
-   - **When** the interface renders repeated records, quantitative metrics/deltas, or charts, read `references/data-collections.md` to allocate primary versus detail attributes, reconcile numbers, and encode chart series.
-   - **When** the interface includes form fields, selection controls, or submission flows, read `references/forms-and-inputs.md` to bind labels, mobile keyboards, autocomplete, submit-time validation, and dirty-state guards.
-   - **When** the interface animates state transitions, handles drag/swipe gestures, or considers an overlay above the canvas, read `references/motion-and-overlays.md` to choose inline versus overlay disclosure and configure interruptible motion, focus containment, and gesture cleanup.
-   - **When** the interface awaits asynchronous data, mutates server state, or announces dynamic updates, read `references/async-lifecycle.md` to preserve layout geometry across loading, empty, error, busy, and live-region states.
-   - **When** the interface supports multiple locales, formats locale-dependent dates/numbers/lists, or renders bidirectional (LTR/RTL) content, read `references/i18n.md` to apply logical CSS properties, directional icon rules, and `Intl` message formatting.
+   - **When** modifying an existing codebase or reviewing an interface or diff, read `references/codebase-and-review.md`.
+   - **When** creating a new color palette, wide-gamut gradient, dark mode, or `prefers-contrast` theme, read `references/color-and-themes.md`.
+   - **When** the interface renders repeated records, quantitative metrics/deltas, or charts, read `references/data-collections.md`.
+   - **When** the interface includes form fields, selection controls, or submission flows, read `references/forms-and-inputs.md`.
+   - **When** the interface animates state transitions, handles drag/swipe gestures, or considers an overlay above the canvas, read `references/motion-and-overlays.md`.
+   - **When** the interface awaits asynchronous data, mutates server state, or announces dynamic updates, read `references/async-lifecycle.md`.
+   - **When** the interface supports multiple locales, formats locale-dependent dates/numbers/lists, or renders bidirectional (LTR/RTL) content, read `references/i18n.md`.
    *Completion criterion*: Run mode (build/modify vs read-only review) is stated, every matching `references/*.md` file is read, and existing project conventions (plus full diff hunks and consumer blast radius in a change review) are inventoried with `file:line` citations.
 
 2. **Emit individual causal rulings before constructing output**: Before emitting any code or review output, walk every applicable `**When**` rule in this skill and opened `references/*.md` files whose decision can vary across individual items in scope. For each such rule—at every nesting level of the interface—identify every concrete item governed by its cause (citing where it sits in the work), state the rule's causal ruling on each item individually while holding all other items fixed (never grouping items into one shared ruling), and emit zero deliverables until every applicable item has an explicit ruling.

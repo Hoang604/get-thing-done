@@ -121,7 +121,7 @@ Put each piece where exactly the runs that need it read it:
 
 Material read by runs that don't need it costs them attention (**sprawl**); material a run needs but doesn't read is missing for that run.
 
-**When** material sits in a file outside SKILL.md, reach it with a **context pointer**, one sentence worded *When [condition], read [file] to [goal].* Whether a run reaches the file depends on that wording, not on the file: when a run misses a file it needed, rewrite the condition to name what the run could see at the moment it needed the file, before pulling the material back into SKILL.md.
+**When** material sits in a file outside SKILL.md, reach it with a **context pointer**, one sentence worded *When [condition], read [file].* Whether a run reaches the file depends on that wording, not on the file: when a run misses a file it needed, rewrite the condition to name what the run could see at the moment it needed the file, before pulling the material back into SKILL.md.
 
 ## Pruning
 

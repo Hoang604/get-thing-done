@@ -54,8 +54,8 @@ _Completion criterion_: tests match the repository's installed Playwright versio
 
 ## References
 
-- **When** choosing locators, chaining/filtering, or writing retrying/polling assertions, read `references/locators-and-assertions.md` to apply the locator priority order and web-first assertion patterns.
-- **When** diagnosing flaky tests, reading a `trace.zip` from the terminal, or debugging failing specs, read `references/flaky-and-debugging.md` to isolate root causes via CLI trace inspection or `--debug=cli`.
-- **When** setting up authentication state, multi-role sessions, or external network/HAR mocking, read `references/auth-and-mocking.md` to configure `storageState`, `setStorageState`, and `page.route`.
-- **When** testing multi-user collaboration, WebSockets/real-time updates, `<canvas>`/WebGL surfaces, coordinate-driven input, or responsive layout geometry, read `references/realtime-and-multiuser.md` to isolate browser contexts, observe/mock WebSockets, verify canvas/coordinate interactions, and align emulated viewports.
-- **When** configuring `playwright.config`, parallel workers, resource locks, or CI sharding with merged blob reports, read `references/config-and-ci.md` to set up workers, sharding, and worker-scoped fixtures.
+- **When** choosing locators, chaining/filtering, or writing retrying/polling assertions, read `references/locators-and-assertions.md`.
+- **When** diagnosing flaky tests, reading a `trace.zip` from the terminal, or debugging failing specs, read `references/flaky-and-debugging.md`.
+- **When** setting up authentication state, multi-role sessions, or external network/HAR mocking, read `references/auth-and-mocking.md`.
+- **When** testing multi-user collaboration, WebSockets/real-time updates, `<canvas>`/WebGL surfaces, coordinate-driven input, or responsive layout geometry, read `references/realtime-and-multiuser.md`.
+- **When** configuring `playwright.config`, parallel workers, resource locks, or CI sharding with merged blob reports, read `references/config-and-ci.md`.

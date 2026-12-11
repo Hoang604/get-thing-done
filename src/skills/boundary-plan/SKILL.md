@@ -39,11 +39,9 @@ Every technical decision answers to one principle:
 
 > **Each change leaves everything outside the boundary with less to know and less to change than before.**
 
-Outside the boundary is anything that interacts with it without seeing inside it, the users included.
+Outside the boundary is anything that interacts with it without seeing inside it, the users included. **Less to change** judges the shape the change leaves behind, never the size of the change itself: edits outside the boundary that remove a pre-change form are what the Day-One Test demands.
 
-- **Less to know.** A boundary's interface is everything a caller must know to use it correctly. Keep that equal to what its signature states: if correct use requires knowing anything the signature does not say, the boundary leaks. The strongest boundary does a great deal of work behind a signature that tells the whole truth.
-- **Less to change.** When behaviour later varies or evolves, the change lands inside the boundary and code outside stays as it is. This judges the shape the change leaves behind, never the size of the change itself: edits outside the boundary that remove a pre-change form are what the Day-One Test demands.
-- **The Deletion Test.** For every structure the change introduces, imagine deleting it. If complexity reappears across its callers, the structure earns its place. If complexity collapses, the structure was accidental and must not exist.
+{{> deep-module}}
 
 Reuse of what the system already has is governed by Minimal System Entropy above (exactly one canonical way); type and contract rigor by the global type safety and invariant policies. This principle restates neither.
 

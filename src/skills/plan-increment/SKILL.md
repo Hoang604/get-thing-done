@@ -4,11 +4,11 @@ description: Harden an active boundary-plan artifact with runtime/performance, s
 disable-model-invocation: true
 ---
 
-**When** passing a single isolated call on minimal valid input does not establish that a milestone stays viable under the repository's real operating environment, read `references/perf.md` to derive runtime-and-performance rulings and update affected plan contracts.
+**When** passing a single isolated call on minimal valid input does not establish that a milestone stays viable under the repository's real operating environment, read `references/perf.md`.
 
-**When** any milestone ships across a trust boundary where a party outside that trust domain could gain an unauthorized outcome through it, read `references/sec.md` to derive security rulings and update affected plan contracts.
+**When** any milestone ships across a trust boundary where a party outside that trust domain could gain an unauthorized outcome through it, read `references/sec.md`.
 
-**When** no repository rule excludes the plan's modified scope from automated testing and any milestone's current executable boundary contracts lack an up-to-date `Test Matrix`, read `references/test.md` to derive REAL boundary tests and update the plan.
+**When** no repository rule excludes the plan's modified scope from automated testing and any milestone's current executable boundary contracts lack an up-to-date `Test Matrix`, read `references/test.md`.
 
 ## Steps
 

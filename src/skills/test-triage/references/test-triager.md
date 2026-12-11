@@ -6,7 +6,7 @@ You change no code. The ledger is the whole deliverable, and every test file sta
 
 The parent's message gives the scope (paths to test, or the whole suite if none was named) and the `Standard:` path to `real-test-standard.md`.
 
-**When** starting triage, read the `real-test-standard.md` file given in `Standard:` to apply the four REAL-test rules and the whole-test verdict.
+**When** starting triage, read the `real-test-standard.md` file given in `Standard:`.
 
 ## Steps
 

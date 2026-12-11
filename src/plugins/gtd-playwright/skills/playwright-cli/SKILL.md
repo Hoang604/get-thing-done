@@ -55,6 +55,6 @@ playwright-cli --raw snapshot > before.yml   # strip status header for piping/di
 
 ## References
 
-- **When** stepping through a failing `@playwright/test` spec interactively, read `references/debugging-tests.md` to attach `playwright-cli` to `--debug=cli` and capture generated Playwright code.
-- **When** mocking network routes or saving/restoring cookies, storage, and auth state in a CLI session, read `references/network-and-state.md` to use `route`, `state-save`/`state-load`, and storage commands.
-- **When** recording traces or videos, running custom Playwright code via `run-code`, or gathering annotated UI feedback, read `references/recording-and-tracing.md` to use the tracing, video, and `run-code` workflows.
+- **When** stepping through a failing `@playwright/test` spec interactively, read `references/debugging-tests.md`.
+- **When** mocking network routes or saving/restoring cookies, storage, and auth state in a CLI session, read `references/network-and-state.md`.
+- **When** recording traces or videos, running custom Playwright code via `run-code`, or gathering annotated UI feedback, read `references/recording-and-tracing.md`.

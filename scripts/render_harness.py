@@ -10,13 +10,16 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping, Sequence
 
 HARNESS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PARTIAL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 KEY_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*$")
 CAP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 VALID_KEY_KINDS = frozenset({"token", "phrase", "block"})
 VALID_PLUGINS_MODES = frozenset({"native", "flatten_enabled", "none"})
+_EMPTY_PARTIALS: Mapping[str, str] = MappingProxyType({})
 
 # Matches template directives and placeholders in a single scan.
 _TAG_RE = re.compile(
@@ -27,9 +30,14 @@ _TAG_RE = re.compile(
     r"|(?P<else_inline>\{\{else\}\})"
     r"|(?P<endif_inline>\{\{/if\}\})"
 )
+_PARTIAL_LINE_RE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)\{\{>[ \t]*(?P<name>[a-z0-9][a-z0-9_-]{0,63})[ \t]*\}\}[ \t]*$"
+)
+_PARTIAL_INLINE_RE = re.compile(r"\{\{>[ \t]*(?P<name>[a-z0-9][a-z0-9_-]{0,63})[ \t]*\}\}")
+_PARTIAL_ANY_RE = re.compile(r"\{\{>[^}]*\}\}")
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\}\}")
 _SUSPICIOUS_DIRECTIVE_RE = re.compile(
-    r"\{\{(?:#if\b[^}]*|else\b[^}]*|/if\b[^}]*|[a-z][a-z0-9_.-]*)\}\}"
+    r"\{\{(?:#if\b[^}]*|else\b[^}]*|/if\b[^}]*|>[^}]*|[a-z][a-z0-9_.-]*)\}\}"
 )
 _FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 _FM_KEY_LINE_RE = re.compile(r"^([A-Za-z0-9_-]+)[ \t]*:(.*)$")
@@ -661,11 +669,112 @@ def _validate_ast_nodes(
             _validate_ast_nodes(node.else_nodes, active_caps, schema, source_label, errors)
 
 
+def _indent_block(text: str, indent: str) -> str:
+    if not indent:
+        return text
+    return "\n".join(f"{indent}{line}" if line else line for line in text.split("\n"))
+
+
+def _expand_partials(
+    body: str,
+    partials: Mapping[str, str],
+    source_label: str,
+    start_line: int,
+    active_stack: tuple[str, ...] = (),
+) -> str:
+    errors: list[str] = []
+
+    def _resolve(name: str, line_no: int) -> str | None:
+        if name in active_stack:
+            cycle = " -> ".join((*active_stack, name))
+            errors.append(f"{source_label}:{line_no}: cyclic partial include ({cycle})")
+            return None
+        snippet = partials.get(name)
+        if snippet is None:
+            errors.append(f"{source_label}:{line_no}: unknown partial {name!r}")
+            return None
+        try:
+            return _expand_partials(
+                snippet,
+                partials,
+                f"partial:{name}",
+                1,
+                (*active_stack, name),
+            )
+        except ValidationError as exc:
+            errors.extend(exc.errors)
+            return None
+
+    def _replace_line(match: re.Match[str]) -> str:
+        line_no = start_line + body.count("\n", 0, match.start())
+        expanded = _resolve(match.group("name"), line_no)
+        if expanded is None:
+            return match.group(0)
+        return _indent_block(expanded, match.group("indent"))
+
+    step1 = _PARTIAL_LINE_RE.sub(_replace_line, body)
+
+    def _replace_inline(match: re.Match[str]) -> str:
+        line_no = start_line + step1.count("\n", 0, match.start())
+        expanded = _resolve(match.group("name"), line_no)
+        if expanded is None:
+            return match.group(0)
+        return expanded
+
+    step2 = _PARTIAL_INLINE_RE.sub(_replace_inline, step1)
+
+    for m in _PARTIAL_ANY_RE.finditer(step2):
+        if _PARTIAL_INLINE_RE.fullmatch(m.group(0)) is None:
+            line_no = start_line + step2.count("\n", 0, m.start())
+            errors.append(f"{source_label}:{line_no}: malformed partial directive {m.group(0)!r}")
+
+    if errors:
+        raise ValidationError(errors)
+    return step2
+
+
+def _load_partials(src_dir: Path) -> dict[str, str]:
+    partials_root = src_dir / "partials"
+    if not partials_root.exists():
+        return {}
+    if not partials_root.is_dir():
+        raise ValidationError([f"{partials_root}: partials path must be a directory"])
+
+    errors: list[str] = []
+    partials: dict[str, str] = {}
+    for entry in sorted(partials_root.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if not entry.is_file() or entry.suffix != ".md":
+            errors.append(f"{entry}: partials directory must contain only .md files")
+            continue
+        name = entry.stem
+        if not PARTIAL_NAME_RE.fullmatch(name):
+            errors.append(
+                f"{entry}: invalid partial name {name!r} (expected {PARTIAL_NAME_RE.pattern})"
+            )
+            continue
+        raw = entry.read_text(encoding="utf-8")
+        if _FRONTMATTER_RE.match(raw):
+            errors.append(f"{entry}: partial files must not contain frontmatter")
+            continue
+        stripped = raw.strip("\n")
+        if not stripped.strip():
+            errors.append(f"{entry}: partial file must be non-empty")
+            continue
+        partials[name] = stripped
+
+    if errors:
+        raise ValidationError(errors)
+    return partials
+
+
 def _validate_template_file(
     content: str,
     schema: HarnessSchema,
     source_label: str,
     inherited_caps: frozenset[str] = frozenset(),
+    partials: Mapping[str, str] = _EMPTY_PARTIALS,
 ) -> tuple[str, ...]:
     errors: list[str] = []
     try:
@@ -700,7 +809,13 @@ def _validate_template_file(
                 )
 
     try:
-        ast = _parse_ast(body, source_label, body_start_line)
+        expanded_body = _expand_partials(body, partials, source_label, body_start_line)
+    except ValidationError as exc:
+        errors.extend(exc.errors)
+        return tuple(errors)
+
+    try:
+        ast = _parse_ast(expanded_body, source_label, body_start_line)
     except ValidationError as exc:
         errors.extend(exc.errors)
         return tuple(errors)
@@ -762,9 +877,12 @@ def render_template(
     schema: HarnessSchema,
     source_label: str,
     inherited_caps: frozenset[str] = frozenset(),
+    partials: Mapping[str, str] = _EMPTY_PARTIALS,
 ) -> str:
     """Validate and render a single markdown template for a harness."""
-    errors = _validate_template_file(content, schema, source_label, inherited_caps=inherited_caps)
+    errors = _validate_template_file(
+        content, schema, source_label, inherited_caps=inherited_caps, partials=partials
+    )
     if errors:
         raise ValidationError(errors)
 
@@ -778,7 +896,8 @@ def render_template(
             ]
         )
 
-    ast = _parse_ast(body, source_label, body_start_line)
+    expanded_body = _expand_partials(body, partials, source_label, body_start_line)
+    ast = _parse_ast(expanded_body, source_label, body_start_line)
     evaluated_body = _evaluate_ast(ast, harness.capabilities)
     rendered_body = _substitute_placeholders(evaluated_body, harness.translations, source_label)
 
@@ -827,8 +946,26 @@ def _read_plugin_disabled(plugin_dir: Path) -> bool:
 
 
 def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
-    """Validate every markdown template under src/skills, src/plugins, and src/rules."""
+    """Validate every markdown template under src/partials, src/skills, src/plugins, and src/rules."""
     errors: list[str] = []
+    partials: dict[str, str] = {}
+    try:
+        partials = _load_partials(src_dir)
+    except ValidationError as exc:
+        errors.extend(exc.errors)
+
+    all_caps = frozenset(schema.capabilities)
+    for name, content in partials.items():
+        # Validate partial AST, directives, nested partials, and known keys; consumer sites enforce capability gating.
+        errors.extend(
+            _validate_template_file(
+                content,
+                schema,
+                str(src_dir / "partials" / f"{name}.md"),
+                inherited_caps=all_caps,
+                partials=partials,
+            )
+        )
 
     skills_root = src_dir / "skills"
     if not skills_root.is_dir():
@@ -849,7 +986,13 @@ def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
                 content = md_file.read_text(encoding="utf-8")
                 file_inherited = frozenset() if md_file == skill_md else inherited
                 errors.extend(
-                    _validate_template_file(content, schema, str(md_file), inherited_caps=file_inherited)
+                    _validate_template_file(
+                        content,
+                        schema,
+                        str(md_file),
+                        inherited_caps=file_inherited,
+                        partials=partials,
+                    )
                 )
 
     plugins_root = src_dir / "plugins"
@@ -879,14 +1022,23 @@ def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
                     file_inherited = frozenset() if md_file == skill_md else inherited
                     errors.extend(
                         _validate_template_file(
-                            content, schema, str(md_file), inherited_caps=file_inherited
+                            content,
+                            schema,
+                            str(md_file),
+                            inherited_caps=file_inherited,
+                            partials=partials,
                         )
                     )
 
     rules_file = src_dir / "rules" / "global.md"
     if rules_file.is_file():
         errors.extend(
-            _validate_template_file(rules_file.read_text(encoding="utf-8"), schema, str(rules_file))
+            _validate_template_file(
+                rules_file.read_text(encoding="utf-8"),
+                schema,
+                str(rules_file),
+                partials=partials,
+            )
         )
 
     if errors:
@@ -898,6 +1050,7 @@ def _render_skill_tree(
     skill_dst_dir: Path,
     harness: HarnessConfig,
     schema: HarnessSchema,
+    partials: Mapping[str, str],
     written: list[Path],
     skipped: list[tuple[str, tuple[str, ...]]],
 ) -> bool:
@@ -928,6 +1081,7 @@ def _render_skill_tree(
                 schema,
                 str(src_file),
                 inherited_caps=file_inherited,
+                partials=partials,
             )
             dst_file.write_text(rendered, encoding="utf-8")
         else:
@@ -946,6 +1100,7 @@ def render_harness(
 ) -> RenderReport:
     """Render skills, plugins, and global rules for one harness."""
     validate_sources(src_dir, schema)
+    partials = _load_partials(src_dir)
 
     base_home = (home_dir if home_dir is not None else Path.home()).resolve()
     if dry_run_dir is not None:
@@ -978,7 +1133,7 @@ def render_harness(
     skills_dst.mkdir(parents=True, exist_ok=True)
     for skill_dir in _iter_skill_dirs(src_dir / "skills"):
         target = skills_dst / skill_dir.name
-        rendered = _render_skill_tree(skill_dir, target, harness, schema, written, skipped)
+        rendered = _render_skill_tree(skill_dir, target, harness, schema, partials, written, skipped)
         if rendered:
             installed_flat_skill_names.add(skill_dir.name)
         elif target.exists():
@@ -1010,6 +1165,7 @@ def render_harness(
                         target_plugin / "skills" / skill_dir.name,
                         harness,
                         schema,
+                        partials,
                         written,
                         skipped,
                     )
@@ -1027,7 +1183,7 @@ def render_harness(
                         )
                     target = skills_dst / skill_dir.name
                     rendered = _render_skill_tree(
-                        skill_dir, target, harness, schema, written, skipped
+                        skill_dir, target, harness, schema, partials, written, skipped
                     )
                     if rendered:
                         installed_flat_skill_names.add(skill_dir.name)
@@ -1039,7 +1195,11 @@ def render_harness(
     if rules_dst is not None and rules_src.is_file():
         rules_dst.parent.mkdir(parents=True, exist_ok=True)
         rendered_rules = render_template(
-            rules_src.read_text(encoding="utf-8"), harness, schema, str(rules_src)
+            rules_src.read_text(encoding="utf-8"),
+            harness,
+            schema,
+            str(rules_src),
+            partials=partials,
         )
         rules_dst.write_text(rendered_rules, encoding="utf-8")
         written.append(rules_dst)
@@ -1128,6 +1288,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.validate is not None:
             validate_sources(args.src_dir, schema)
+            partials = _load_partials(args.src_dir)
             targets = (
                 [Path(p) for p in args.validate]
                 if args.validate
@@ -1150,6 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
                                 schema,
                                 str(md),
                                 inherited_caps=frozenset() if md == skill_md else inherited,
+                                partials=partials,
                             )
                 plugins_root = args.src_dir / "plugins"
                 if plugins_root.is_dir() and harness.install.plugins_mode != "none":
@@ -1188,11 +1350,16 @@ def main(argv: list[str] | None = None) -> int:
                                     schema,
                                     str(md),
                                     inherited_caps=frozenset() if md == skill_md else inherited,
+                                    partials=partials,
                                 )
                 rules_src = args.src_dir / "rules" / "global.md"
                 if harness.install.rules_file is not None and rules_src.is_file():
                     render_template(
-                        rules_src.read_text(encoding="utf-8"), harness, schema, str(rules_src)
+                        rules_src.read_text(encoding="utf-8"),
+                        harness,
+                        schema,
+                        str(rules_src),
+                        partials=partials,
                     )
                 print(f"OK: {harness.id} ({manifest_path})")
             return 0

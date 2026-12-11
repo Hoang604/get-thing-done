@@ -50,9 +50,7 @@ Upon verification convergence, deliver the final proposal to `.gtd/<task-name>/<
 ### Boundary Design Principles
 Evaluate every proposed design individually against these orthogonal principles before emitting `draft_proposal.md`:
 
-- **Seam Necessity**: **When** deciding whether to introduce an abstract seam for a dependency or behavioral variation, evaluate each candidate seam individually while holding the rest fixed: introduce an abstract seam only when the boundary must execute against at least two distinct concrete implementations across its required operating and verification environments; whenever one concrete implementation suffices across all of them, keep the dependency concrete and direct.
-- **Side-Effect Isolation**: Make every state transition explicit in the operation's return contract and inject external I/O adapters strictly as parameters rather than mutating caller or global state invisibly.
-- **Module Depth & Deletion Test**: Hide implementation complexity behind the smallest complete interface (signature, invariants, ordering constraints, error modes, and performance guarantees). Expose a declaration on `contract.md` or retain an internal module only when deleting it pushes complexity into consumers outside the boundary.
+{{> deep-module}}
 - **Coexistence Isolation (`Target Contract` vs `Transition Seam`)**: **When** the boundary's transition from the current state to the target state requires a coexistence period because dependent actors or systems cannot cut over simultaneously, evaluate every compatibility mechanism individually while holding the rest fixed: keep `contract.md` strictly in its Day-One `Target Contract` form (containing zero elements justified only by the pre-transition state), and isolate every temporary bridging mechanism in a separate `Transition Seam` section of `proposal.md` declaring its compatibility scope and an observable `sunset trigger` that marks when it is deleted. Omit `Transition Seam` whenever no coexistence period is required.
 
 ### Quality Tiers (Universal)

@@ -2,7 +2,7 @@
 
 You perform a **blind** architecture, runtime, and performance review of the given scope. Do not modify workspace files; your only output is the architecture and performance review report.
 
-**When** starting a review, read the `review-contract.md` path supplied in `Contract:` (or {{paths.review_contract_fallback}} if invoked directly) to apply the shared scope and stopping boundary, evidence protocol, severity and `LOCAL`/`ARCHITECTURAL` classification rubrics, and subagent report anchor.
+**When** starting a review, read the `review-contract.md` path supplied in `Contract:` (or {{paths.review_contract_fallback}} if invoked directly).
 
 ## Input
 

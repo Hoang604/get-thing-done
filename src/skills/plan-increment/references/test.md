@@ -1,6 +1,6 @@
 # Boundary Test Increment
 
-**When** designing tests for an active plan (`implementation_plan.md` or `implementation_plan_round_<N>.md`), read `../../test-triage/references/real-test-standard.md` to apply the four REAL-test rules and the whole-test verdict.
+**When** designing tests for an active plan (`implementation_plan.md` or `implementation_plan_round_<N>.md`), read `../../test-triage/references/real-test-standard.md`.
 
 Every test you add to the active plan must earn a **REAL** verdict under that standard, and every existing test that breaks under a milestone's boundary change or fails the Day-One Test must be retired in that milestone.
 
