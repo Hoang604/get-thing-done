@@ -35,6 +35,11 @@ _PARTIAL_LINE_RE = re.compile(
 )
 _PARTIAL_INLINE_RE = re.compile(r"\{\{>[ \t]*(?P<name>[a-z0-9][a-z0-9_-]{0,63})[ \t]*\}\}")
 _PARTIAL_ANY_RE = re.compile(r"\{\{>[^}]*\}\}")
+_REF_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])"
+    r"(?P<prefix><skill-dir>/|\.\./\.\./(?P<other>[a-z0-9][a-z0-9_-]*)/)?"
+    r"references/(?P<name>[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md)"
+)
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\}\}")
 _SUSPICIOUS_DIRECTIVE_RE = re.compile(
     r"\{\{(?:#if\b[^}]*|else\b[^}]*|/if\b[^}]*|>[^}]*|[a-z][a-z0-9_.-]*)\}\}"
@@ -945,6 +950,105 @@ def _read_plugin_disabled(plugin_dir: Path) -> bool:
     return disabled
 
 
+def _collect_src_skill_dirs(src_dir: Path) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    skills_root = src_dir / "skills"
+    if skills_root.is_dir():
+        for skill_dir in _iter_skill_dirs(skills_root):
+            result[skill_dir.name] = skill_dir
+    plugins_root = src_dir / "plugins"
+    if plugins_root.is_dir():
+        for plugin_dir in _iter_skill_dirs(plugins_root):
+            plugin_skills = plugin_dir / "skills"
+            if plugin_skills.is_dir():
+                for skill_dir in _iter_skill_dirs(plugin_skills):
+                    result.setdefault(skill_dir.name, skill_dir)
+    return result
+
+
+def _validate_reference_paths(
+    body: str,
+    skill_src_dir: Path,
+    src_skill_dirs: Mapping[str, Path],
+    source_label: str,
+) -> tuple[str, ...]:
+    errors: list[str] = []
+    for match in _REF_PATH_RE.finditer(body):
+        prefix = match.group("prefix")
+        other = match.group("other")
+        name = match.group("name")
+        if ".." in name:
+            errors.append(f"{source_label}: unsafe reference filename {name!r}")
+            continue
+        if other is not None:
+            other_src = src_skill_dirs.get(other)
+            if other_src is None or not (other_src / "references" / name).is_file():
+                errors.append(
+                    f"{source_label}: broken cross-skill reference {match.group(0)!r}"
+                )
+        elif prefix == "<skill-dir>/":
+            if not (skill_src_dir / "references" / name).is_file():
+                errors.append(
+                    f"{source_label}: broken skill reference {match.group(0)!r}"
+                )
+    return tuple(errors)
+
+
+def _resolve_reference_paths(
+    rendered: str,
+    skill_src_dir: Path,
+    skill_dst_dir: Path,
+    src_skill_dirs: Mapping[str, Path],
+    dst_skill_dirs: Mapping[str, Path],
+    source_label: str,
+) -> str:
+    fm_match = _FRONTMATTER_RE.match(rendered)
+    if fm_match is not None:
+        fm_prefix = rendered[: fm_match.end()]
+        body = rendered[fm_match.end() :]
+    else:
+        fm_prefix = ""
+        body = rendered
+
+    errors: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = match.group("prefix")
+        other = match.group("other")
+        name = match.group("name")
+        if ".." in name:
+            errors.append(f"{source_label}: unsafe reference filename {name!r}")
+            return match.group(0)
+        if other is not None:
+            other_src = src_skill_dirs.get(other)
+            other_dst = dst_skill_dirs.get(other)
+            if (
+                other_src is None
+                or other_dst is None
+                or not (other_src / "references" / name).is_file()
+            ):
+                errors.append(
+                    f"{source_label}: unresolved cross-skill reference {match.group(0)!r}"
+                )
+                return match.group(0)
+            return (other_dst / "references" / name).as_posix()
+        if prefix == "<skill-dir>/":
+            if not (skill_src_dir / "references" / name).is_file():
+                errors.append(
+                    f"{source_label}: unresolved skill reference {match.group(0)!r}"
+                )
+                return match.group(0)
+            return (skill_dst_dir / "references" / name).as_posix()
+        if (skill_src_dir / "references" / name).is_file():
+            return (skill_dst_dir / "references" / name).as_posix()
+        return match.group(0)
+
+    resolved_body = _REF_PATH_RE.sub(_replace, body)
+    if errors:
+        raise ValidationError(errors)
+    return fm_prefix + resolved_body
+
+
 def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
     """Validate every markdown template under src/partials, src/skills, src/plugins, and src/rules."""
     errors: list[str] = []
@@ -953,6 +1057,8 @@ def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
         partials = _load_partials(src_dir)
     except ValidationError as exc:
         errors.extend(exc.errors)
+
+    src_skill_dirs = _collect_src_skill_dirs(src_dir)
 
     all_caps = frozenset(schema.capabilities)
     for name, content in partials.items():
@@ -994,6 +1100,11 @@ def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
                         partials=partials,
                     )
                 )
+                fm_match = _FRONTMATTER_RE.match(content)
+                body_only = content[fm_match.end() :] if fm_match is not None else content
+                errors.extend(
+                    _validate_reference_paths(body_only, skill_dir, src_skill_dirs, str(md_file))
+                )
 
     plugins_root = src_dir / "plugins"
     if plugins_root.is_dir():
@@ -1029,6 +1140,13 @@ def validate_sources(src_dir: Path, schema: HarnessSchema) -> None:
                             partials=partials,
                         )
                     )
+                    fm_match = _FRONTMATTER_RE.match(content)
+                    body_only = content[fm_match.end() :] if fm_match is not None else content
+                    errors.extend(
+                        _validate_reference_paths(
+                            body_only, skill_dir, src_skill_dirs, str(md_file)
+                        )
+                    )
 
     rules_file = src_dir / "rules" / "global.md"
     if rules_file.is_file():
@@ -1051,6 +1169,8 @@ def _render_skill_tree(
     harness: HarnessConfig,
     schema: HarnessSchema,
     partials: Mapping[str, str],
+    src_skill_dirs: Mapping[str, Path],
+    dst_skill_dirs: Mapping[str, Path],
     written: list[Path],
     skipped: list[tuple[str, tuple[str, ...]]],
 ) -> bool:
@@ -1082,6 +1202,14 @@ def _render_skill_tree(
                 str(src_file),
                 inherited_caps=file_inherited,
                 partials=partials,
+            )
+            rendered = _resolve_reference_paths(
+                rendered,
+                skill_src_dir,
+                skill_dst_dir,
+                src_skill_dirs,
+                dst_skill_dirs,
+                str(src_file),
             )
             dst_file.write_text(rendered, encoding="utf-8")
         else:
@@ -1125,6 +1253,27 @@ def render_harness(
         else None
     )
 
+    src_skill_dirs = _collect_src_skill_dirs(src_dir)
+    dst_skill_dirs: dict[str, Path] = {
+        skill_dir.name: skills_dst / skill_dir.name
+        for skill_dir in _iter_skill_dirs(src_dir / "skills")
+    }
+    plugins_root = src_dir / "plugins"
+    if plugins_root.is_dir():
+        if harness.install.plugins_mode == "native":
+            assert plugins_dst is not None
+            for plugin_dir in _iter_skill_dirs(plugins_root):
+                for skill_dir in _iter_skill_dirs(plugin_dir / "skills"):
+                    dst_skill_dirs.setdefault(
+                        skill_dir.name, plugins_dst / plugin_dir.name / "skills" / skill_dir.name
+                    )
+        elif harness.install.plugins_mode == "flatten_enabled":
+            for plugin_dir in _iter_skill_dirs(plugins_root):
+                if _read_plugin_disabled(plugin_dir):
+                    continue
+                for skill_dir in _iter_skill_dirs(plugin_dir / "skills"):
+                    dst_skill_dirs.setdefault(skill_dir.name, skills_dst / skill_dir.name)
+
     written: list[Path] = []
     skipped: list[tuple[str, tuple[str, ...]]] = []
     installed_flat_skill_names: set[str] = set()
@@ -1133,14 +1282,23 @@ def render_harness(
     skills_dst.mkdir(parents=True, exist_ok=True)
     for skill_dir in _iter_skill_dirs(src_dir / "skills"):
         target = skills_dst / skill_dir.name
-        rendered = _render_skill_tree(skill_dir, target, harness, schema, partials, written, skipped)
+        rendered = _render_skill_tree(
+            skill_dir,
+            target,
+            harness,
+            schema,
+            partials,
+            src_skill_dirs,
+            dst_skill_dirs,
+            written,
+            skipped,
+        )
         if rendered:
             installed_flat_skill_names.add(skill_dir.name)
         elif target.exists():
             shutil.rmtree(target)
 
     # 2. Plugins
-    plugins_root = src_dir / "plugins"
     if plugins_root.is_dir():
         if harness.install.plugins_mode == "native":
             assert plugins_dst is not None
@@ -1166,6 +1324,8 @@ def render_harness(
                         harness,
                         schema,
                         partials,
+                        src_skill_dirs,
+                        dst_skill_dirs,
                         written,
                         skipped,
                     )
@@ -1183,7 +1343,15 @@ def render_harness(
                         )
                     target = skills_dst / skill_dir.name
                     rendered = _render_skill_tree(
-                        skill_dir, target, harness, schema, partials, written, skipped
+                        skill_dir,
+                        target,
+                        harness,
+                        schema,
+                        partials,
+                        src_skill_dirs,
+                        dst_skill_dirs,
+                        written,
+                        skipped,
                     )
                     if rendered:
                         installed_flat_skill_names.add(skill_dir.name)

@@ -689,6 +689,97 @@ class TestRenderHarness(unittest.TestCase):
             for out in (core_out, plug_out, rules_out):
                 self.assertNotIn("{{>", out)
 
+    def test_render_harness_resolves_reference_paths_to_absolute_installed_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema = rh.load_schema(_write_json(tmp_path / "schema.json", _minimal_schema_dict()))
+            harness = rh.load_harness(
+                _write_json(
+                    tmp_path / "demo.json",
+                    _minimal_harness_dict(
+                        "demo",
+                        plugins_mode="native",
+                        plugins_dir="~/.demo/plugins",
+                        rules_file=None,
+                    ),
+                ),
+                schema,
+            )
+
+            src_dir = tmp_path / "src"
+            alpha_ref = src_dir / "skills" / "alpha" / "references" / "guide.md"
+            alpha_ref.parent.mkdir(parents=True)
+            alpha_ref.write_text("Guide body.\n", encoding="utf-8")
+            (src_dir / "skills" / "alpha" / "SKILL.md").write_text(
+                "---\n"
+                "name: alpha\n"
+                "description: uses references/guide.md\n"
+                "---\n"
+                "Read `references/guide.md`.\n"
+                "Pass `<skill-dir>/references/guide.md`.\n"
+                "Glob `references/*.md`.\n"
+                "Already `/already/abs/references/guide.md`.\n"
+                "Companion `references/companion-only.md`.\n",
+                encoding="utf-8",
+            )
+
+            plugin_dir = src_dir / "plugins" / "pack"
+            _write_json(plugin_dir / "plugin.json", {"name": "pack"})
+            beta_local = plugin_dir / "skills" / "beta" / "references" / "local.md"
+            beta_local.parent.mkdir(parents=True)
+            beta_local.write_text("Local ref.\n", encoding="utf-8")
+            (plugin_dir / "skills" / "beta" / "SKILL.md").write_text(
+                "---\nname: beta\ndescription: b\n---\nBody.\n", encoding="utf-8"
+            )
+            (plugin_dir / "skills" / "beta" / "references" / "worker.md").write_text(
+                "Cross `../../alpha/references/guide.md` and `references/local.md`.\n",
+                encoding="utf-8",
+            )
+
+            fake_home = tmp_path / "home"
+            rh.render_harness(src_dir, harness, schema, home_dir=fake_home)
+
+            abs_alpha_guide = (fake_home.resolve() / ".demo/skills/alpha/references/guide.md").as_posix()
+            abs_beta_local = (
+                fake_home.resolve() / ".demo/plugins/pack/skills/beta/references/local.md"
+            ).as_posix()
+
+            alpha_out = (fake_home / ".demo/skills/alpha/SKILL.md").read_text(encoding="utf-8")
+            beta_worker_out = (
+                fake_home / ".demo/plugins/pack/skills/beta/references/worker.md"
+            ).read_text(encoding="utf-8")
+
+            self.assertIn("description: uses references/guide.md", alpha_out)
+            self.assertIn(f"Read `{abs_alpha_guide}`.", alpha_out)
+            self.assertIn(f"Pass `{abs_alpha_guide}`.", alpha_out)
+            self.assertNotIn("<skill-dir>/references/", alpha_out)
+            self.assertIn("Glob `references/*.md`.", alpha_out)
+            self.assertIn("Already `/already/abs/references/guide.md`.", alpha_out)
+            self.assertIn("Companion `references/companion-only.md`.", alpha_out)
+            self.assertIn(
+                f"Cross `{abs_alpha_guide}` and `{abs_beta_local}`.", beta_worker_out
+            )
+            self.assertNotIn("../../alpha/", beta_worker_out)
+
+    def test_validate_sources_rejects_broken_explicit_reference_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            schema = rh.load_schema(_write_json(tmp_path / "schema.json", _minimal_schema_dict()))
+
+            for label, body in (
+                ("missing_local", "Read `<skill-dir>/references/missing.md`.\n"),
+                ("missing_skill", "Read `../../unknown-skill/references/a.md`.\n"),
+                ("missing_cross_file", "Read `../../alpha/references/missing.md`.\n"),
+            ):
+                src_dir = tmp_path / label
+                skill_md = src_dir / "skills" / "alpha" / "SKILL.md"
+                skill_md.parent.mkdir(parents=True)
+                skill_md.write_text(
+                    f"---\nname: alpha\ndescription: d\n---\n{body}", encoding="utf-8"
+                )
+                with self.assertRaises(rh.ValidationError, msg=label):
+                    rh.validate_sources(src_dir, schema)
+
 
 if __name__ == "__main__":
     unittest.main()
