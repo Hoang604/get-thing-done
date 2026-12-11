@@ -136,13 +136,6 @@
       "usage_example": "Write the full result to `{{paths.subagent_dir}}/<artifact>.md`.",
       "reference": "<appDataDir>/brain/<your-conversation-id>"
     },
-    "paths.review_contract_fallback": {
-      "kind": "token",
-      "required_capability": null,
-      "description": "Fallback path to code-review's review-contract.md when a reviewer reference is invoked directly.",
-      "usage_example": "Read the contract at the supplied path (or {{paths.review_contract_fallback}} if invoked directly).",
-      "reference": "`<appDataDir>/../config/plugins/gtd-audit/skills/code-review/review-contract.md`"
-    },
     "subagent.self_type": {
       "kind": "token",
       "required_capability": "subagents",

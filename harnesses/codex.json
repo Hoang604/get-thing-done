@@ -34,7 +34,6 @@
     "paths.scratch_dir": "/tmp",
     "paths.conversation_dir": ".gtd",
     "paths.subagent_dir": ".gtd/subagents",
-    "paths.review_contract_fallback": "`~/.agents/skills/code-review/review-contract.md`",
     "subagent.self_type": "`self`",
     "subagent.invoke_tool": "`collaboration.spawn_agent`",
     "subagent.spawn_self_inline": "`collaboration.spawn_agent` with `fork_turns: \"all\"`",

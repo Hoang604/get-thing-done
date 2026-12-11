@@ -36,7 +36,6 @@
     "paths.scratch_dir": "<Artifact Directory>/scratch",
     "paths.conversation_dir": "<appDataDir>/brain/<conversation-id>",
     "paths.subagent_dir": "<appDataDir>/brain/<your-conversation-id>",
-    "paths.review_contract_fallback": "`<appDataDir>/../config/plugins/gtd-audit/skills/code-review/review-contract.md`",
     "subagent.self_type": "`self`",
     "subagent.invoke_tool": "`invoke_subagent`",
     "subagent.spawn_self_inline": "`invoke_subagent` with `TypeName: \"self\"` and `Model: \"inherit\"`",

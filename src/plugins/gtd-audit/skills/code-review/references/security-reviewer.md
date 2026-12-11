@@ -2,7 +2,7 @@
 
 You perform a **blind** security review of the given scope under adversarial inputs and deployment configurations. Do not modify workspace files; your only output is the security review report.
 
-**When** starting a review, read the `review-contract.md` path supplied in `Contract:` (or {{paths.review_contract_fallback}} if invoked directly).
+**When** starting a review, read the `review-contract.md` path supplied in `Contract:` (or `references/review-contract.md` if invoked directly).
 
 ## Input
 

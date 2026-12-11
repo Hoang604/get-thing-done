@@ -36,11 +36,9 @@ _PARTIAL_LINE_RE = re.compile(
 _PARTIAL_INLINE_RE = re.compile(r"\{\{>[ \t]*(?P<name>[a-z0-9][a-z0-9_-]{0,63})[ \t]*\}\}")
 _PARTIAL_ANY_RE = re.compile(r"\{\{>[^}]*\}\}")
 _REF_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:"
-    r"<skill-dir>/(?P<skill_rel>(?:references/)?[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md)"
-    r"|\.\./\.\./(?P<other>[a-z0-9][a-z0-9_-]*)/references/(?P<other_name>[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md)"
-    r"|references/(?P<bare_name>[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md)"
-    r")"
+    r"(?<![A-Za-z0-9_./-])"
+    r"(?P<prefix><skill-dir>/|\.\./\.\./(?P<other>[a-z0-9][a-z0-9_-]*)/)?"
+    r"references/(?P<name>[A-Za-z0-9_-][A-Za-z0-9_.-]*\.md)"
 )
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-z][a-z0-9_]*\.[a-z][a-z0-9_.]*)\}\}")
 _SUSPICIOUS_DIRECTIVE_RE = re.compile(
@@ -976,22 +974,20 @@ def _validate_reference_paths(
 ) -> tuple[str, ...]:
     errors: list[str] = []
     for match in _REF_PATH_RE.finditer(body):
-        skill_rel = match.group("skill_rel")
+        prefix = match.group("prefix")
         other = match.group("other")
-        other_name = match.group("other_name")
-        bare_name = match.group("bare_name")
-        raw_name = skill_rel or other_name or bare_name or ""
-        if ".." in raw_name:
-            errors.append(f"{source_label}: unsafe reference filename {raw_name!r}")
+        name = match.group("name")
+        if ".." in name:
+            errors.append(f"{source_label}: unsafe reference filename {name!r}")
             continue
-        if other is not None and other_name is not None:
+        if other is not None:
             other_src = src_skill_dirs.get(other)
-            if other_src is None or not (other_src / "references" / other_name).is_file():
+            if other_src is None or not (other_src / "references" / name).is_file():
                 errors.append(
                     f"{source_label}: broken cross-skill reference {match.group(0)!r}"
                 )
-        elif skill_rel is not None:
-            if not (skill_src_dir / skill_rel).is_file():
+        elif prefix == "<skill-dir>/":
+            if not (skill_src_dir / "references" / name).is_file():
                 errors.append(
                     f"{source_label}: broken skill reference {match.group(0)!r}"
                 )
@@ -1017,36 +1013,34 @@ def _resolve_reference_paths(
     errors: list[str] = []
 
     def _replace(match: re.Match[str]) -> str:
-        skill_rel = match.group("skill_rel")
+        prefix = match.group("prefix")
         other = match.group("other")
-        other_name = match.group("other_name")
-        bare_name = match.group("bare_name")
-        raw_name = skill_rel or other_name or bare_name or ""
-        if ".." in raw_name:
-            errors.append(f"{source_label}: unsafe reference filename {raw_name!r}")
+        name = match.group("name")
+        if ".." in name:
+            errors.append(f"{source_label}: unsafe reference filename {name!r}")
             return match.group(0)
-        if other is not None and other_name is not None:
+        if other is not None:
             other_src = src_skill_dirs.get(other)
             other_dst = dst_skill_dirs.get(other)
             if (
                 other_src is None
                 or other_dst is None
-                or not (other_src / "references" / other_name).is_file()
+                or not (other_src / "references" / name).is_file()
             ):
                 errors.append(
                     f"{source_label}: unresolved cross-skill reference {match.group(0)!r}"
                 )
                 return match.group(0)
-            return (other_dst / "references" / other_name).as_posix()
-        if skill_rel is not None:
-            if not (skill_src_dir / skill_rel).is_file():
+            return (other_dst / "references" / name).as_posix()
+        if prefix == "<skill-dir>/":
+            if not (skill_src_dir / "references" / name).is_file():
                 errors.append(
                     f"{source_label}: unresolved skill reference {match.group(0)!r}"
                 )
                 return match.group(0)
-            return (skill_dst_dir / skill_rel).as_posix()
-        if bare_name is not None and (skill_src_dir / "references" / bare_name).is_file():
-            return (skill_dst_dir / "references" / bare_name).as_posix()
+            return (skill_dst_dir / "references" / name).as_posix()
+        if (skill_src_dir / "references" / name).is_file():
+            return (skill_dst_dir / "references" / name).as_posix()
         return match.group(0)
 
     resolved_body = _REF_PATH_RE.sub(_replace, body)

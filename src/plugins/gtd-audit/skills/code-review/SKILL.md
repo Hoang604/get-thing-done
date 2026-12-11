@@ -5,7 +5,7 @@ disable-model-invocation: true
 requires-capabilities: [subagents]
 ---
 
-**When** merging findings, checking severity or class alignment, or formatting the delivered report, read `<skill-dir>/review-contract.md`.
+**When** merging findings, checking severity or class alignment, or formatting the delivered report, read `references/review-contract.md`.
 
 ## 1. Resolve scope, size, shard, and dispatch
 
@@ -19,9 +19,9 @@ Measure total target source and configuration bytes in one shell command (`wc -c
 - **When** total target size is `<= 500 KB`: keep the scope as **1 slice** (`K = 1`).
 - **When** total target size is `> 500 KB`: partition the target files along cohesive directory or subsystem boundaries into `K = min(4, ceil(total_bytes / 500 KB))` non-overlapping slices so each slice stays cohesive.
 
-In one turn, pick a run directory `.gtd/review/<run-id>/`, resolve `<skill-dir>/references/security-reviewer.md`, `<skill-dir>/references/architecture-perf-reviewer.md`, and `<skill-dir>/review-contract.md` dynamically without reading the reviewer reference files into Main Agent context, and invoke {{subagent.invoke_tool}} in parallel for all `K` pairs (`2K` {{subagent.self_type}} subagents total) using the exact prompt structure below{{#if cap.compaction_hooks}} so the context-budget guard activates{{/if}}:
-1. {{subagent.spawn_self_param_line}}, **Role**: `Security Reviewer` (or `Security Reviewer <k>` when `K > 1`), **Prompt**: `Review security scope: <scope-or-slice>. Instructions: <skill-dir>/references/security-reviewer.md. Contract: <skill-dir>/review-contract.md. Output: .gtd/review/<run-id>/security_review_report.md (or security_review_report_<k>.md when K > 1). Read the instructions and contract files, execute your blind security review protocol, and deliver the report to the Output path.`
-2. {{subagent.spawn_self_param_line}}, **Role**: `Architecture & Perf Reviewer` (or `Architecture & Perf Reviewer <k>` when `K > 1`), **Prompt**: `Review architecture-perf scope: <scope-or-slice>. Instructions: <skill-dir>/references/architecture-perf-reviewer.md. Contract: <skill-dir>/review-contract.md. Output: .gtd/review/<run-id>/architecture_perf_review_report.md (or architecture_perf_review_report_<k>.md when K > 1). Read the instructions and contract files, execute your blind architecture-perf review protocol, and deliver the report to the Output path.`
+In one turn, pick a run directory `.gtd/review/<run-id>/`, resolve `<skill-dir>/references/security-reviewer.md`, `<skill-dir>/references/architecture-perf-reviewer.md`, and `<skill-dir>/references/review-contract.md` dynamically without reading the reviewer reference files into Main Agent context, and invoke {{subagent.invoke_tool}} in parallel for all `K` pairs (`2K` {{subagent.self_type}} subagents total) using the exact prompt structure below{{#if cap.compaction_hooks}} so the context-budget guard activates{{/if}}:
+1. {{subagent.spawn_self_param_line}}, **Role**: `Security Reviewer` (or `Security Reviewer <k>` when `K > 1`), **Prompt**: `Review security scope: <scope-or-slice>. Instructions: <skill-dir>/references/security-reviewer.md. Contract: <skill-dir>/references/review-contract.md. Output: .gtd/review/<run-id>/security_review_report.md (or security_review_report_<k>.md when K > 1). Read the instructions and contract files, execute your blind security review protocol, and deliver the report to the Output path.`
+2. {{subagent.spawn_self_param_line}}, **Role**: `Architecture & Perf Reviewer` (or `Architecture & Perf Reviewer <k>` when `K > 1`), **Prompt**: `Review architecture-perf scope: <scope-or-slice>. Instructions: <skill-dir>/references/architecture-perf-reviewer.md. Contract: <skill-dir>/references/review-contract.md. Output: .gtd/review/<run-id>/architecture_perf_review_report.md (or architecture_perf_review_report_<k>.md when K > 1). Read the instructions and contract files, execute your blind architecture-perf review protocol, and deliver the report to the Output path.`
 
 *Invocation Contract:* Dispatch with this exact prompt structure. Do NOT append custom conversational steering.
 

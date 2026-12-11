@@ -36,7 +36,6 @@
     "paths.scratch_dir": "/tmp/opencode",
     "paths.conversation_dir": ".gtd/<conversation-id>",
     "paths.subagent_dir": ".gtd/<conversation-id>",
-    "paths.review_contract_fallback": "`~/.config/opencode/skills/code-review/review-contract.md`",
     "subagent.self_type": "`general`",
     "subagent.invoke_tool": "`subagent`",
     "subagent.spawn_self_inline": "`subagent` with `agent: \"general\"` and the inherited model",
