@@ -27,5 +27,5 @@ npx playwright trace close
 
 - **Inspect `error-context.md` first:** When Playwright writes `test-results/<test>/error-context.md`, read its page snapshot alongside traces to inspect visible DOM, labels, and state at failure before digging into `trace.zip`.
 - **Intermittent failures:** Diff `actions` output of a passing trace vs. a failing trace, then inspect `snapshot <first-diverging-id> --phase before`.
-- **Interactive live stepping:** When static trace inspection is insufficient, run `PLAYWRIGHT_HTML_OPEN=never npx playwright test <spec> --debug=cli` in the background and attach with the companion `playwright-cli` skill (`references/debugging-tests.md`).
+- **Interactive live stepping:** When static trace inspection is insufficient, run `PLAYWRIGHT_HTML_OPEN=never npx playwright test <spec> --debug=cli` in the background and attach with the companion `playwright-cli` skill (`../../playwright-cli/references/debugging-tests.md`).
 - **Capture `errorContext` on intermittent matchers (1.60+):** Attach `err.errorContext` in `test.afterEach` when `testInfo.status !== testInfo.expectedStatus` to record the element's aria snapshot at failure time.

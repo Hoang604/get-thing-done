@@ -710,13 +710,16 @@ class TestRenderHarness(unittest.TestCase):
             alpha_ref = src_dir / "skills" / "alpha" / "references" / "guide.md"
             alpha_ref.parent.mkdir(parents=True)
             alpha_ref.write_text("Guide body.\n", encoding="utf-8")
+            (src_dir / "skills" / "alpha" / "contract.md").write_text(
+                "Contract body.\n", encoding="utf-8"
+            )
             (src_dir / "skills" / "alpha" / "SKILL.md").write_text(
                 "---\n"
                 "name: alpha\n"
                 "description: uses references/guide.md\n"
                 "---\n"
                 "Read `references/guide.md`.\n"
-                "Pass `<skill-dir>/references/guide.md`.\n"
+                "Pass `<skill-dir>/references/guide.md` and `<skill-dir>/contract.md`.\n"
                 "Glob `references/*.md`.\n"
                 "Already `/already/abs/references/guide.md`.\n"
                 "Companion `references/companion-only.md`.\n",
@@ -740,6 +743,7 @@ class TestRenderHarness(unittest.TestCase):
             rh.render_harness(src_dir, harness, schema, home_dir=fake_home)
 
             abs_alpha_guide = (fake_home.resolve() / ".demo/skills/alpha/references/guide.md").as_posix()
+            abs_alpha_contract = (fake_home.resolve() / ".demo/skills/alpha/contract.md").as_posix()
             abs_beta_local = (
                 fake_home.resolve() / ".demo/plugins/pack/skills/beta/references/local.md"
             ).as_posix()
@@ -751,8 +755,8 @@ class TestRenderHarness(unittest.TestCase):
 
             self.assertIn("description: uses references/guide.md", alpha_out)
             self.assertIn(f"Read `{abs_alpha_guide}`.", alpha_out)
-            self.assertIn(f"Pass `{abs_alpha_guide}`.", alpha_out)
-            self.assertNotIn("<skill-dir>/references/", alpha_out)
+            self.assertIn(f"Pass `{abs_alpha_guide}` and `{abs_alpha_contract}`.", alpha_out)
+            self.assertNotIn("<skill-dir>/", alpha_out)
             self.assertIn("Glob `references/*.md`.", alpha_out)
             self.assertIn("Already `/already/abs/references/guide.md`.", alpha_out)
             self.assertIn("Companion `references/companion-only.md`.", alpha_out)
@@ -768,6 +772,7 @@ class TestRenderHarness(unittest.TestCase):
 
             for label, body in (
                 ("missing_local", "Read `<skill-dir>/references/missing.md`.\n"),
+                ("missing_root_file", "Read `<skill-dir>/missing.md`.\n"),
                 ("missing_skill", "Read `../../unknown-skill/references/a.md`.\n"),
                 ("missing_cross_file", "Read `../../alpha/references/missing.md`.\n"),
             ):

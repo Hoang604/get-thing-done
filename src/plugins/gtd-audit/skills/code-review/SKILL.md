@@ -5,7 +5,7 @@ disable-model-invocation: true
 requires-capabilities: [subagents]
 ---
 
-**When** merging findings, checking severity or class alignment, or formatting the delivered report, read `review-contract.md`.
+**When** merging findings, checking severity or class alignment, or formatting the delivered report, read `<skill-dir>/review-contract.md`.
 
 ## 1. Resolve scope, size, shard, and dispatch
 
