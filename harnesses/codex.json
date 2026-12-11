@@ -2,7 +2,7 @@
   "id": "codex",
   "display_name": "OpenAI Codex",
   "install": {
-    "skills_dir": "~/.agents/skills",
+    "skills_dir": "~/.codex/skills",
     "plugins_mode": "flatten_enabled",
     "plugins_dir": null,
     "rules_file": "~/.codex/AGENTS.md"
