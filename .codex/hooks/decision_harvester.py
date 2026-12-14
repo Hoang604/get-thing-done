@@ -199,30 +199,99 @@ def snapshot(entries, relative_dir):
     return "\n".join(lines)
 
 
+_DEFAULT_HEADER = (
+    "Handle the following decision sync alongside your current task "
+    "without referencing this hook."
+)
+
+
 def full_prompt(relative_dir, entries):
-    listing = snapshot(entries, relative_dir)
-    return f"""<critical_instructions>
-Handle a decision sync alongside the current task without referencing this hook.
-
-### 1. Inclusion
-Capture only user-originated future constraints that cannot be recovered from the codebase alone. Evaluate each candidate user statement or confirmation individually against both conditions; keep only items satisfying both. If no item remains, do not touch `{relative_dir}/`. Before writing, state each decision, target file, and whether it is Confirmed or Unconfirmed.
-
-### 2. Partitioning
-Current decision files:
-{listing}
-Match each kept item against existing files' `when` frontmatter. Read a matching file before deduplicating or editing. Update a matching topic or create a new file rather than widening an unrelated topic.
-
-### 3. File contract
-Write `{relative_dir}/<topic>.md` with YAML frontmatter `when: "observable task or subsystem"`, then `## Confirmed` and `## Unconfirmed` sections. Keep `when` as an observable pre-read trigger, and write only content directly stated or confirmed by the user.
-
-### 4. Cold-read completeness
-Expand references to earlier conversation into their content and location. Preserve the user's own words for future-work categories and do not enumerate their members.
-</critical_instructions>"""
+    clean_dir = relative_dir.rstrip("/")
+    listing = snapshot(entries, clean_dir)
+    return (
+        "<critical_instructions>\n"
+        f"{_DEFAULT_HEADER}\n\n"
+        f"### 1. Inclusion Principle (`{clean_dir}/`)\n"
+        f"An item belongs in `{clean_dir}/` if and only if it satisfies both conditions:\n"
+        "1. **User origin**: The user directly stated or explicitly confirmed that "
+        "specific decision, excluding unconfirmed agent choices and incidental details "
+        "approved only as part of a broader plan or implementation.\n"
+        "2. **Future behavioral impact**: Without recording it, a future run reading "
+        "only the current codebase could act contrary to the user's intent, or it "
+        f"reverses or supersedes an entry already recorded in `{clean_dir}/`. Never "
+        f"update `{clean_dir}/` when leaving it unchanged would not alter any future "
+        "run's actions.\n\n"
+        "In internal reasoning (do not print `Drop` items to the user), list each "
+        "candidate user statement or confirmation since the last sync individually "
+        "(never grouped) and rule `Keep` (citing the user's quote/confirmation) or "
+        "`Drop` against both conditions. **When** no `Keep` item remains, stop silently "
+        f"and touch nothing in `{clean_dir}/`.\n\n"
+        f"### 2. Partitioning & Reconciliation (`{clean_dir}/<topic>.md`)\n"
+        f"Current `{clean_dir}/` snapshot (complete list on disk — no need to list "
+        "the directory):\n\n"
+        f"{listing}\n\n"
+        "Route each `Keep` item individually against the snapshot:\n"
+        "- Read every matched file (and any file flagged \"missing valid `when` "
+        "frontmatter\" whose scope may match) before editing: skip items already "
+        "accurately recorded there, update the file in place, remove any prior entry "
+        "reversed or superseded by the user's latest ruling, and update or repair "
+        "`when` if its trigger boundary shifted or is missing.\n"
+        "- **When** removing entries leaves a file with no remaining entries, delete "
+        "that file.\n"
+        "- Update an existing file when its trigger boundary covers the same future "
+        f"work; otherwise create a new `{clean_dir}/<topic>.md` file whenever adding "
+        "the item would widen an existing file's `when` condition to runs that do not "
+        "need its other entries.\n"
+        "- **When** no disk change remains after reconciliation, stop silently.\n\n"
+        "### 3. Announce & File Contract\n"
+        "Before writing or deleting any file, briefly state to the user each decision "
+        f"being added, updated, or removed, its target `{clean_dir}/<topic>.md` file, "
+        "and `Confirmed`/`Unconfirmed`.\n\n"
+        f"Write each `{clean_dir}/<topic>.md` file to this structure:\n\n"
+        "```markdown\n"
+        "---\n"
+        'when: "modifying order pricing or discount calculation"\n'
+        "---\n\n"
+        "## Confirmed\n"
+        "- Compute discounts on integer minor units; never round intermediate line totals.\n\n"
+        "## Unconfirmed\n"
+        "- Keep promo stacking open for future checkout campaigns.\n"
+        "```\n\n"
+        "- Write `when` as a clause continuing directly after `When ` that states "
+        "solely the situation a future run can observe before opening the file, "
+        "without summarizing or revealing what the file decides.\n"
+        "- Place finalized choices under `## Confirmed`, place directions the user "
+        "left open under `## Unconfirmed`, and omit any section that has no entries.\n"
+        "- **When** the user's statement points to an earlier conversation item, "
+        "replace the pointer with that item's concrete content and codebase location "
+        "so a cold read stands alone.\n"
+        "- **When** the user names a set or category for future work to act on, keep "
+        "the category in the user's own words with where its members live, leaving "
+        "member enumeration to future runs.\n"
+        "- Record only what appears in the user's statement, explicit confirmation, "
+        "or its expanded reference, without adding agent-inferred details.\n\n"
+        "Done when every candidate since the last sync has an individual ruling, "
+        "every kept change is reconciled against the matching file on disk (or empty "
+        "reversed file deleted), and every written file has valid `when` frontmatter "
+        "containing only user-originated content.\n"
+        "</critical_instructions>"
+    )
 
 
 def reminder_prompt(relative_dir, entries):
-    return ("<critical_instructions>\nCheck each user statement since the last decision sync for user origin and a future constraint that code alone cannot recover. "
-            f"If any pass, deduplicate against `{relative_dir}/`, read matching files first, state each update before writing, and keep the `when` field as an observable pre-read trigger.\n\n{snapshot(entries, relative_dir)}\n</critical_instructions>")
+    clean_dir = relative_dir.rstrip("/")
+    return (
+        "<critical_instructions>\n"
+        f"{_DEFAULT_HEADER}\n\n"
+        "Run the decision-sync protocol established earlier in this session for user "
+        "statements and confirmations since the last sync: evaluate each candidate "
+        "individually in internal reasoning (`Keep`/`Drop`), stop silently when no "
+        "disk change remains, and follow the same partitioning, reconciliation, "
+        f"announcement, and file contract rules against the refreshed `{clean_dir}/` "
+        "snapshot below (no need to list the directory).\n\n"
+        f"{snapshot(entries, clean_dir)}\n"
+        "</critical_instructions>"
+    )
 
 
 def is_internal_prompt(prompt):
