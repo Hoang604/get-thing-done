@@ -1763,6 +1763,495 @@ class TestQuotaTracer(unittest.TestCase):
             self.assertEqual(len(ivs3), 1)
             self.assertTrue(ivs3[0].is_clean)
 
+    def test_concurrent_ingest_serializes_usage_dedup_and_unifies_empty_plan_tier(
+        self,
+    ) -> None:
+        import sqlite3
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "concurrent.sqlite3"
+            rt = "2026-12-19T22:15:00Z"
+            email = "multi@example.com"
+            tier = "Google AI Ultra"
+
+            # Anchor snapshot with known tier.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email=email,
+                        plan_tier=tier,
+                        conv_id="c1",
+                        q5h=0.95,
+                        q5h_reset=rt,
+                    ),
+                    now_ts=100.0,
+                ),
+                db_path=db,
+            )
+
+            # Two concurrent writers racing with identical (conv_id, usage_sig).
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def _worker(ts_val: float) -> None:
+                try:
+                    barrier.wait()
+                    quota_tracer.ingest_payload(
+                        quota_tracer.parse_ingest_payload(
+                            _make_payload(
+                                email=email,
+                                plan_tier=tier,
+                                conv_id="c1",
+                                in_tok=1_000_000,
+                                q5h=0.945,
+                                q5h_reset=rt,
+                            ),
+                            now_ts=ts_val,
+                        ),
+                        db_path=db,
+                    )
+                except BaseException as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_worker, args=(110.0,))
+            t2 = threading.Thread(target=_worker, args=(110.1,))
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            self.assertEqual(errors, [])
+
+            # Follow-up tick omits plan_tier; must inherit known tier instead of splitting account.
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        email=email,
+                        plan_tier="",
+                        conv_id="c1",
+                        in_tok=1_000_001,
+                        q5h=0.940,
+                        q5h_reset=rt,
+                    ),
+                    now_ts=120.0,
+                ),
+                db_path=db,
+            )
+
+            conn = sqlite3.connect(str(db))
+            try:
+                step_count = conn.execute("SELECT COUNT(*) FROM usage_steps").fetchone()[0]
+                self.assertEqual(step_count, 2)
+                # Inject a legacy duplicate usage_step and empty-tier snapshot to verify read-time healing.
+                conn.execute(
+                    """
+                    INSERT INTO usage_steps (
+                        ts, email, plan_tier, conversation_id, model_name,
+                        model_family, effort, input_tokens, cache_read_tokens,
+                        cache_create_tokens, output_tokens, exceeds_200k,
+                        running_subagents, usage_sig
+                    ) SELECT ts + 0.05, email, '', conversation_id, model_name,
+                             model_family, effort, input_tokens, cache_read_tokens,
+                             cache_create_tokens, output_tokens, exceeds_200k,
+                             running_subagents, usage_sig
+                      FROM usage_steps ORDER BY id DESC LIMIT 1
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quota_snapshots (
+                        ts, email, plan_tier, bucket, remaining_fraction,
+                        reset_time, reset_in_seconds, conversation_id, running_subagents
+                    ) VALUES (130.0, ?, '', 'gemini-5h', 0.935, ?, 3600, 'c1', 0)
+                    """,
+                    (email, rt),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO usage_steps (
+                        ts, email, plan_tier, conversation_id, model_name,
+                        model_family, effort, input_tokens, cache_read_tokens,
+                        cache_create_tokens, output_tokens, exceeds_200k,
+                        running_subagents, usage_sig
+                    ) VALUES (
+                        129.0, ?, '', 'c1', 'Gemini 4 Neon (High)', 'gemini', 'high',
+                        1000002, 0, 0, 0, 0, 0, '1000002:0:0'
+                    )
+                    """,
+                    (email,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            reports, ivs = quota_tracer.build_reports(db_path=db, buckets=("gemini-5h",))
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0].email, email)
+            self.assertEqual(reports[0].plan_tier, tier)
+            self.assertEqual(len(ivs), 3)
+            for iv in ivs:
+                self.assertAlmostEqual(iv.cost_usd or 0.0, 3.0, places=3)
+                self.assertAlmostEqual(iv.usd_per_pct or 0.0, 6.0, places=3)
+
+    def test_glitch_future_reset_time_does_not_drop_active_window_and_expired_poll_ignored(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "glitch_rt.sqlite3"
+            # Base epoch: 2026-12-07T15:00:00Z = 1796655600
+            base_ts = 1796655600.0
+            rt_expired = "2026-12-03T07:00:00Z"
+            rt_active = "2026-12-12T22:15:00Z"
+            rt_glitch_future = "2026-12-14T08:50:00Z"
+
+            events = [
+                (base_ts, "c1", 0, 0.90, rt_active),
+                (base_ts + 60.0, "c1", 1_000_000, 0.88, rt_active),
+                # Single spurious future-reset_time snapshot must not cut off rt_active.
+                (base_ts + 120.0, "c1", 0, 1.00, rt_glitch_future),
+                (base_ts + 180.0, "c1", 1_500_000, 0.85, rt_active),
+                # Expired stale poll from days ago must be ignored.
+                (base_ts + 240.0, "old-tab", 0, 0.10, rt_expired),
+                (base_ts + 300.0, "c1", 1_500_001, 0.82, rt_active),
+            ]
+            for ts_v, cid, in_t, frac, rt_v in events:
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id=cid,
+                            in_tok=in_t,
+                            qwk=frac,
+                            qwk_reset=rt_v,
+                        ),
+                        now_ts=ts_v,
+                    ),
+                    db_path=db,
+                )
+
+            ivs, wmap = quota_tracer.build_intervals(
+                db_path=db, buckets=("gemini-weekly",)
+            )
+            wins = wmap[("alice@example.com", "Google AI Ultra", "gemini-weekly")]
+            self.assertEqual(len(wins), 1)
+            self.assertAlmostEqual(wins[0].start_fraction, 0.90, places=6)
+            self.assertAlmostEqual(wins[0].end_fraction, 0.82, places=6)
+            self.assertAlmostEqual(wins[0].total_delta_pct, 8.0, places=6)
+            self.assertEqual(len(ivs), 3)
+            self.assertAlmostEqual(wins[0].total_cost_usd, 12.0, places=3)
+
+    def test_cross_conv_confirmed_rebound_unfreezes_anchor_without_breaking_stale_poll(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "cross_conv_rebound.sqlite3"
+            rt = "2026-12-14T06:01:45Z"
+            events = [
+                (100.0, "conv-a", 0, 0.95),
+                (110.0, "conv-a", 1_000_000, 0.90),
+                # Transient dip on conv-a right before conv-a goes silent forever.
+                (120.0, "conv-a", 0, 0.85),
+                # conv-b observes a hold then rebounds upward (0.84 -> 0.89), proving 0.85 was transient.
+                (130.0, "conv-b", 0, 0.84),
+                (140.0, "conv-b", 0, 0.89),
+                # Settled drop after rebound: 0.89 -> 0.88 (1.0%) for $6.00 -> $6.00/1%.
+                (150.0, "conv-b", 2_000_000, 0.88),
+            ]
+            for ts_v, cid, in_t, frac in events:
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id=cid,
+                            in_tok=in_t,
+                            q5h=frac,
+                            q5h_reset=rt,
+                        ),
+                        now_ts=ts_v,
+                    ),
+                    db_path=db,
+                )
+
+            ivs, wmap = quota_tracer.build_intervals(db_path=db, buckets=("gemini-5h",))
+            wins = wmap[("alice@example.com", "Google AI Ultra", "gemini-5h")]
+            self.assertEqual(len(wins), 1)
+            self.assertAlmostEqual(wins[0].end_fraction, 0.88, places=6)
+            self.assertAlmostEqual(wins[0].total_delta_pct, 7.0, places=6)
+            self.assertGreaterEqual(len(ivs), 2)
+            self.assertAlmostEqual(ivs[-1].delta_pct, 1.0, places=6)
+            self.assertAlmostEqual(ivs[-1].usd_per_pct or 0.0, 6.0, places=4)
+
+    def test_local_reliability_filters_reject_sub_quantization_cross_bucket_holds_and_external_burn(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "reliability.sqlite3"
+            rt5 = "2026-12-14T06:01:45Z"
+            rtw = "2026-12-19T22:15:07Z"
+            q5 = 0.95
+            qw = 0.90
+            ts = 100.0
+
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", q5h=q5, q5h_reset=rt5, qwk=qw, qwk_reset=rtw
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # 6 clean paired intervals: exactly $6.00/1% on 5h and 4:1 ratio with weekly.
+            for idx in range(1, 7):
+                ts += 10.0
+                q5 -= 0.001  # 0.10%
+                qw -= 0.00025  # 0.025% (4:1 ratio)
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="c1",
+                            in_tok=200_000 + idx,  # ~$0.60 -> $6.00/1%
+                            q5h=q5,
+                            q5h_reset=rt5,
+                            qwk=qw,
+                            qwk_reset=rtw,
+                        ),
+                        now_ts=ts,
+                    ),
+                    db_path=db,
+                )
+
+            # (a) Sub-quantization noise: Δ5h = 0.0003% with $1.50 spend -> $5000/1%.
+            ts += 10.0
+            q5 -= 0.000003
+            qw -= 0.00000075
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=500_000,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # (b) Provisional 1% hold on both buckets (1:1 ratio vs 4:1 consensus).
+            ts += 10.0
+            q5 -= 0.01
+            qw -= 0.01
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=200_099,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # (c) Concurrent external-machine burn keeping 4:1 ratio (Δ5h=1.0%, Δwk=0.25%)
+            # while local machine only spends $0.60 -> $0.60/1% outlier.
+            ts += 10.0
+            q5 -= 0.01
+            qw -= 0.0025
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=200_199,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # Query single bucket ("gemini-5h") to verify sibling weekly data still protects it.
+            reports, ivs = quota_tracer.build_reports(
+                db_path=db, buckets=("gemini-5h",)
+            )
+            self.assertEqual(len(reports), 1)
+            rep = reports[0]
+            self.assertEqual(rep.total_intervals, 9)
+            self.assertEqual(rep.clean_intervals, 6)
+            self.assertIsNotNone(rep.usd_per_pct_stats)
+            assert rep.usd_per_pct_stats is not None
+            self.assertAlmostEqual(rep.usd_per_pct_stats.median, 6.0, places=3)
+            self.assertAlmostEqual(rep.usd_per_pct_stats.mean, 6.0, places=3)
+            self.assertLess(rep.usd_per_pct_stats.cv_pct or 100.0, 1.0)
+            self.assertFalse(ivs[-1].is_clean)
+            self.assertFalse(ivs[-2].is_clean)
+            self.assertFalse(ivs[-3].is_clean)
+            self.assertTrue(
+                any(
+                    a.usd_per_pct is not None and abs(a.usd_per_pct - 0.60) < 0.05
+                    for a in rep.anomalies
+                )
+            )
+
+    def test_long_hold_plateau_release_preserves_mid_plateau_intervals_and_short_window_consensus(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Path(tmp_dir) / "plateau_release.sqlite3"
+            rt5 = "2026-12-14T06:01:45Z"
+            rtw = "2026-12-19T22:15:07Z"
+            q5 = 0.95
+            qw = 0.90
+            ts = 100.0
+
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", q5h=q5, q5h_reset=rt5, qwk=qw, qwk_reset=rtw
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # Initial 1% hold placed on both buckets (1:1 ratio vs 4:1 true ratio).
+            ts += 10.0
+            q5 -= 0.01
+            qw -= 0.01
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=100_000,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # 5 clean $24/1% weekly ($6/1% 5h, 4:1 ratio) drops while the 1% hold stays active,
+            # mixed with 6 corrupted intervals (holds + concurrent external-machine burn) so >50% are noisy.
+            for idx in range(1, 6):
+                ts += 10.0
+                q5 -= 0.001  # 0.10% -> $0.60 = $6/1%
+                qw -= 0.00025  # 0.025% -> $0.60 = $24/1%
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="c1",
+                            in_tok=200_000 + idx,
+                            q5h=q5,
+                            q5h_reset=rt5,
+                            qwk=qw,
+                            qwk_reset=rtw,
+                        ),
+                        now_ts=ts,
+                    ),
+                    db_path=db,
+                )
+
+                ts += 10.0
+                if idx % 2 == 1:
+                    # Non-4:1 hold step (1:1 ratio).
+                    q5 -= 0.005
+                    qw -= 0.005
+                else:
+                    # 4:1 external-machine burn ($0.30 local for 0.10% weekly -> $3/1%).
+                    q5 -= 0.004
+                    qw -= 0.001
+                quota_tracer.ingest_payload(
+                    quota_tracer.parse_ingest_payload(
+                        _make_payload(
+                            conv_id="c1",
+                            in_tok=100_000 + idx,
+                            q5h=q5,
+                            q5h_reset=rt5,
+                            qwk=qw,
+                            qwk_reset=rtw,
+                        ),
+                        now_ts=ts,
+                    ),
+                    db_path=db,
+                )
+
+            # One more 4:1 external-machine burn so corrupted count (7) strictly exceeds clean count (6).
+            ts += 10.0
+            q5 -= 0.004
+            qw -= 0.001
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=100_099,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # Later confirmed rebound releases the early holds, jumping ABOVE the entire plateau!
+            ts += 10.0
+            q5 = 0.945
+            qw = 0.895
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1", q5h=q5, q5h_reset=rt5, qwk=qw, qwk_reset=rtw
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            # One clean settled drop after the rebound release: Δ5h=1.0%, Δwk=0.25% for $6.00 -> $24/1%.
+            ts += 10.0
+            q5 -= 0.01
+            qw -= 0.0025
+            quota_tracer.ingest_payload(
+                quota_tracer.parse_ingest_payload(
+                    _make_payload(
+                        conv_id="c1",
+                        in_tok=2_000_000,
+                        q5h=q5,
+                        q5h_reset=rt5,
+                        qwk=qw,
+                        qwk_reset=rtw,
+                    ),
+                    now_ts=ts,
+                ),
+                db_path=db,
+            )
+
+            reports, _ = quota_tracer.build_reports(
+                db_path=db, buckets=("gemini-weekly",)
+            )
+            self.assertEqual(len(reports), 1)
+            rep = reports[0]
+            self.assertEqual(rep.clean_intervals, 6)
+            self.assertIsNotNone(rep.usd_per_pct_stats)
+            assert rep.usd_per_pct_stats is not None
+            self.assertAlmostEqual(rep.usd_per_pct_stats.median, 24.0, places=2)
+            self.assertLess(rep.usd_per_pct_stats.cv_pct or 100.0, 1.0)
+            self.assertEqual(len(rep.windows), 1)
+            # Net window drop is 0.90 -> 0.8925 = 0.75%, never double-counting released holds.
+            self.assertAlmostEqual(rep.windows[0].total_delta_pct, 0.75, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
