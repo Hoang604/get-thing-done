@@ -27,8 +27,8 @@ DEFAULT_ITERATIONS: int = 3
 LOOP_COMMAND_RE: re.Pattern[str] = re.compile(r"^/loop\b")
 ITERATION_FLAG_RE: re.Pattern[str] = re.compile(r"(?:^|\s)--([1-9]\d*)\b")
 SKILL_REL_CANDIDATES: tuple[Path, ...] = (
-    Path(".gemini/antigravity-cli/skills/loop/SKILL.md"),
     Path(".gemini/config/skills/loop/SKILL.md"),
+    Path(".gemini/antigravity-cli/skills/loop/SKILL.md"),
     Path(".agents/skills/loop/SKILL.md"),
 )
 
@@ -47,8 +47,8 @@ def resolve_loop_skill_path(payload: dict[str, object]) -> str:
 
     gemini_root: Path = SCRIPT_DIR.parent.parent
     for rel_sub in (
-        Path("antigravity-cli/skills/loop/SKILL.md"),
         Path("config/skills/loop/SKILL.md"),
+        Path("antigravity-cli/skills/loop/SKILL.md"),
     ):
         script_candidate: Path = gemini_root / rel_sub
         if script_candidate.is_file():
@@ -60,7 +60,7 @@ def resolve_loop_skill_path(payload: dict[str, object]) -> str:
         if home_candidate.is_file():
             return str(home_candidate.resolve())
 
-    return str(home_dir / ".gemini/antigravity-cli/skills/loop/SKILL.md")
+    return str(home_dir / ".gemini/config/skills/loop/SKILL.md")
 
 
 def build_continue_user_message(payload: dict[str, object]) -> str:

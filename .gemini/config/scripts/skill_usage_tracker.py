@@ -39,8 +39,8 @@ SLASH_COMMAND_RE: re.Pattern[str] = re.compile(
 )
 
 SKILL_DIR_REL_CANDIDATES: tuple[Path, ...] = (
-    Path(".gemini/antigravity-cli/skills"),
     Path(".gemini/config/skills"),
+    Path(".gemini/antigravity-cli/skills"),
     Path(".gemini/skills"),
     Path(".agents/skills"),
     Path(".agent/skills"),

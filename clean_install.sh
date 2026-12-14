@@ -74,7 +74,7 @@ if has_harness "antigravity-cli"; then
     LEGACY_PATHS=(
         "$SCRIPT_DIR/.gemini/config/scripts/__pycache__"
         "$TARGET_HOME/.gemini/antigravity-cli/agents"
-        "$TARGET_HOME/.gemini/config/skills"
+        "$TARGET_HOME/.gemini/antigravity-cli/skills"
         "$TARGET_HOME/.gemini/config/agents"
         "$TARGET_HOME/.gemini/config/scripts"
     )

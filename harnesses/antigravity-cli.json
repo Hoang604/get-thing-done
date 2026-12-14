@@ -2,7 +2,7 @@
   "id": "antigravity-cli",
   "display_name": "Google Antigravity CLI",
   "install": {
-    "skills_dir": "~/.gemini/antigravity-cli/skills",
+    "skills_dir": "~/.gemini/config/skills",
     "plugins_mode": "native",
     "plugins_dir": "~/.gemini/config/plugins",
     "rules_file": "~/.gemini/GEMINI.md"

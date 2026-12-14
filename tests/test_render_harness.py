@@ -376,7 +376,7 @@ class TestRenderHarness(unittest.TestCase):
                 REPO_ROOT / "src", agy_harness, repo_schema, home_dir=agy_home
             )
             self.assertEqual(report.skipped_skills, ())
-            self.assertTrue((agy_home / ".gemini/antigravity-cli/skills/boundary-plan/SKILL.md").is_file())
+            self.assertTrue((agy_home / ".gemini/config/skills/boundary-plan/SKILL.md").is_file())
             self.assertTrue((agy_home / ".gemini/config/plugins/gtd-audit/plugin.json").is_file())
             self.assertTrue((agy_home / ".gemini/GEMINI.md").is_file())
 
@@ -461,9 +461,12 @@ class TestRenderHarness(unittest.TestCase):
     def test_clean_install_and_install_antigravity_in_isolated_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp) / "home"
-            legacy_skill = fake_home / ".gemini/config/skills/stale/SKILL.md"
+            legacy_skill = fake_home / ".gemini/antigravity-cli/skills/stale/SKILL.md"
             legacy_skill.parent.mkdir(parents=True)
             legacy_skill.write_text("legacy", encoding="utf-8")
+            stale_current_skill = fake_home / ".gemini/config/skills/stale/SKILL.md"
+            stale_current_skill.parent.mkdir(parents=True)
+            stale_current_skill.write_text("stale", encoding="utf-8")
 
             proc = subprocess.run(
                 [
@@ -480,8 +483,9 @@ class TestRenderHarness(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-            self.assertFalse((fake_home / ".gemini/config/skills").exists())
-            self.assertTrue((fake_home / ".gemini/antigravity-cli/skills/boundary-plan/SKILL.md").is_file())
+            self.assertFalse((fake_home / ".gemini/antigravity-cli/skills").exists())
+            self.assertFalse((fake_home / ".gemini/config/skills/stale/SKILL.md").exists())
+            self.assertTrue((fake_home / ".gemini/config/skills/boundary-plan/SKILL.md").is_file())
             self.assertTrue(
                 (fake_home / ".gemini/config/plugins/gtd-audit/skills/code-review/SKILL.md").is_file()
             )

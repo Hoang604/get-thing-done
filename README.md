@@ -29,7 +29,7 @@ cd .. && rm -rf gtd-temp
 
 | Harness ID | Manifest | Skills Target | Plugins Mode | Global Rules Target | Runtime Assets |
 |---|---|---|---|---|---|
-| `antigravity-cli` | [antigravity-cli.json](harnesses/antigravity-cli.json) | `~/.gemini/antigravity-cli/skills` | `native` (`~/.gemini/config/plugins`) | `~/.gemini/GEMINI.md` | Hooks ([hooks.json](.gemini/config/hooks.json)), scripts, statusline |
+| `antigravity-cli` | [antigravity-cli.json](harnesses/antigravity-cli.json) | `~/.gemini/config/skills` | `native` (`~/.gemini/config/plugins`) | `~/.gemini/GEMINI.md` | Hooks ([hooks.json](.gemini/config/hooks.json)), scripts, statusline |
 | `codex` | [codex.json](harnesses/codex.json) | `~/.agents/skills` | `flatten_enabled` | `~/.codex/AGENTS.md` | Codex hooks ([hooks.json.template](.codex/hooks.json.template)) |
 | `opencode` | [opencode.json](harnesses/opencode.json) | `~/.config/opencode/skills` | `flatten_enabled` | `~/.config/opencode/AGENTS.md` | Config & plugins ([harnesses/assets/opencode/](harnesses/assets/opencode/)) |
 
