@@ -404,7 +404,14 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const formatManaged = (managed: ManagedSubagent): string =>
-		formatLine(managed.id, managed.status, managed.agent, managed.model ?? "-", managed.cwd, managed.task);
+		formatLine(
+			managed.id,
+			managed.status === "running" ? "running" : "idle",
+			managed.agent,
+			managed.model ?? "-",
+			managed.cwd,
+			managed.task,
+		);
 
 	const listSubagentLines = (): string[] => {
 		const activeIds = new Set(managedById.keys());
@@ -414,12 +421,19 @@ export default function (pi: ExtensionAPI) {
 			lines.push(formatManaged(managed));
 		}
 		for (const record of listSubagentRecords()) {
-			if (activeIds.has(record.id) || record.status === "killed") continue;
-			let status: string;
-			if (!record.sessionFile || !fs.existsSync(record.sessionFile)) status = "missing";
-			else if (record.status === "failed") status = "failed";
-			else if (isOwnerAlive(record.owner) && record.status !== "stopped") status = record.status;
-			else status = "resumable";
+			if (activeIds.has(record.id)) continue;
+			if (record.status === "killed" || !record.sessionFile || !fs.existsSync(record.sessionFile)) {
+				try {
+					removeSubagentRecord(record.id);
+				} catch {
+					/* ignore cleanup errors */
+				}
+				continue;
+			}
+			const status =
+				isOwnerAlive(record.owner) && record.owner.pid !== process.pid && record.status === "running"
+					? "running"
+					: "idle";
 			lines.push(formatLine(record.id, status, record.agent, record.model ?? "-", record.cwd, record.task));
 		}
 		return lines;
@@ -488,6 +502,25 @@ export default function (pi: ExtensionAPI) {
 		const client = managed.client;
 		if (!client) return;
 		managed.unsubscribeReport = client.onEvent((event) => {
+			if (event.type === "agent_start" || event.type === "agent_settled") {
+				if (
+					managed.reportHandled ||
+					managed.stopPromise ||
+					managed.status === "killed" ||
+					managed.status === "stopped" ||
+					managed.status === "failed"
+				) {
+					return;
+				}
+				const status = event.type === "agent_start" ? "running" : "idle";
+				managed.status = status;
+				try {
+					updateSubagentRecord(managed.id, { status, owner: currentOwner() });
+				} catch {
+					/* ignore */
+				}
+				return;
+			}
 			if (event.type !== "message_end") return;
 			const text = extractReportText(event.message);
 			if (text === null) return;
@@ -549,6 +582,7 @@ export default function (pi: ExtensionAPI) {
 				managed.result.status = aborted ? "aborted" : "failed";
 				managed.abortController = null;
 				await stopManaged(managed, "failed");
+				managedById.delete(managed.id);
 				emitSettled(managed.id);
 				notifyParent(managed, `Agent ${managed.result.status}: ${text}`, true);
 			}
