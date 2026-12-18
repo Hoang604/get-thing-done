@@ -23,9 +23,23 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, loadUserAgents } from "./agents.ts";
+import {
+	acquireSubagentLease,
+	currentOwner,
+	ensureSubagentDirs,
+	getSubagentSessionsDir,
+	isOwnerAlive,
+	listSubagentRecords,
+	readSubagentRecord,
+	releaseSubagentLease,
+	removeSubagentRecord,
+	saveSubagentRecord,
+	updateSubagentRecord,
+} from "./registry.ts";
 
 const SUBAGENT_CHILD_ENV = "PI_SUBAGENT_CHILD";
 const SUBAGENT_REPORT_TYPE = "subagent-report";
+const SUBAGENT_REPORTING_EVENT = "gtd:subagent-reporting";
 const SUBAGENT_SYSTEM_PROMPT = `You are a subagent working under a parent agent. Your final response is not delivered to the parent; use the report_to_parent tool to deliver your final result. Call report_to_parent only when your assigned task is fully complete, or when you are blocked and need a decision from the parent. Do not call it for intermediate progress, status updates, timer waits, or nested subagent waits; continue working silently through those states.`;
 
 type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
@@ -50,13 +64,21 @@ interface ManagedSubagent {
 	agent: string;
 	task: string;
 	cwd: string;
-	status: "running" | "idle" | "failed" | "killed";
+	status: "running" | "idle" | "failed" | "killed" | "stopped";
 	client: RpcClient | null;
 	result: SingleResult;
+	sessionFile: string;
+	// Empty when the subagent inherits the parent model.
+	model?: string;
+	// Empty when the subagent inherits the parent thinking level.
+	thinkingLevel?: string;
 	tmpPromptDir: string | null;
 	tmpPromptPath: string | null;
 	abortController: AbortController | null;
 	unsubscribeReport: (() => void) | null;
+	leaseToken: string;
+	reportHandled: boolean;
+	stopPromise: Promise<void> | null;
 }
 
 const SubagentParams = Type.Object({
@@ -74,10 +96,12 @@ const SendMessageParams = Type.Object({
 });
 
 const ManageSubagentsParams = Type.Object({
-	action: StringEnum(["list", "kill"] as const, {
-		description: "Manage subagent sessions: list them or kill one by ID",
+	action: StringEnum(["list", "kill", "resume", "set_model"] as const, {
+		description: "Manage subagent sessions: list, kill, resume, or set_model",
 	}),
-	subagent_id: Type.Optional(Type.String({ description: "Subagent ID to kill (required for action='kill')" })),
+	subagent_id: Type.Optional(Type.String({ description: "Subagent ID (required for kill, resume, set_model)" })),
+	provider: Type.Optional(Type.String({ description: "Model provider (required for set_model)" })),
+	model_id: Type.Optional(Type.String({ description: "Model ID (required for set_model)" })),
 });
 
 function getFinalOutput(messages: Message[]): string {
@@ -164,7 +188,7 @@ function cleanupManagedTempFiles(managed: ManagedSubagent): void {
 	}
 }
 
-async function stopManaged(managed: ManagedSubagent, status: "failed" | "killed"): Promise<void> {
+async function stopManaged(managed: ManagedSubagent, status: "failed" | "killed" | "stopped"): Promise<void> {
 	const client = managed.client;
 	managed.client = null;
 	managed.unsubscribeReport?.();
@@ -183,6 +207,19 @@ async function stopManaged(managed: ManagedSubagent, status: "failed" | "killed"
 	}
 	cleanupManagedTempFiles(managed);
 	managed.status = status;
+	try {
+		updateSubagentRecord(managed.id, { status });
+	} catch {
+		/* ignore registry update errors during cleanup */
+	}
+	if (managed.leaseToken) {
+		try {
+			releaseSubagentLease(managed.id, managed.leaseToken);
+		} catch {
+			/* ignore */
+		}
+		managed.leaseToken = "";
+	}
 }
 
 function applySessionEvent(managed: ManagedSubagent, event: JsonAgentSessionEvent, emitUpdate?: () => void): void {
@@ -261,6 +298,9 @@ async function createManagedAgent(
 	approveProject: boolean,
 ): Promise<ManagedSubagent> {
 	const id = randomUUID();
+	ensureSubagentDirs();
+	const leaseToken = acquireSubagentLease(id);
+	if (!leaseToken) throw new Error("Failed to acquire subagent lease");
 	const result: SingleResult = {
 		id,
 		agent: agent.name,
@@ -268,10 +308,11 @@ async function createManagedAgent(
 		status: "running",
 		messages: [],
 	};
-	const args: string[] = ["--no-session"];
+	const args: string[] = ["--session-dir", getSubagentSessionsDir(), "--session-id", id];
 	const model = agent.model ?? dispatchDefaults.model;
+	const thinkingLevel = agent.model ? undefined : dispatchDefaults.thinkingLevel;
 	if (model) args.push("--model", model);
-	if (!agent.model && dispatchDefaults.thinkingLevel) args.push("--thinking", dispatchDefaults.thinkingLevel);
+	if (thinkingLevel) args.push("--thinking", thinkingLevel);
 	if (agent.tools && agent.tools.length > 0) args.push("--tools", [...new Set([...agent.tools, "report_to_parent"])].join(","));
 	if (approveProject) args.push("--approve");
 
@@ -283,10 +324,16 @@ async function createManagedAgent(
 		status: "running",
 		client: null,
 		result,
+		sessionFile: "",
+		model,
+		thinkingLevel,
 		tmpPromptDir: null,
 		tmpPromptPath: null,
 		abortController: null,
 		unsubscribeReport: null,
+		leaseToken,
+		reportHandled: false,
+		stopPromise: null,
 	};
 
 	try {
@@ -300,6 +347,24 @@ async function createManagedAgent(
 		const client = new RpcClient({ cliPath, cwd, args, env: { [SUBAGENT_CHILD_ENV]: "1" } });
 		managed.client = client;
 		await client.start();
+		const state = await client.getState();
+		if (!state.sessionFile) throw new Error("Subagent did not create a persistent session file");
+		managed.sessionFile = state.sessionFile;
+		const now = Date.now();
+		saveSubagentRecord({
+			id,
+			agent: agent.name,
+			task,
+			cwd,
+			sessionFile: managed.sessionFile,
+			model,
+			thinkingLevel,
+			approveProject,
+			status: "running",
+			createdAt: now,
+			updatedAt: now,
+			owner: currentOwner(),
+		});
 		return managed;
 	} catch (error) {
 		result.errorMessage = error instanceof Error ? error.message : String(error);
@@ -331,6 +396,81 @@ export default function (pi: ExtensionAPI) {
 		pi.events.emit("gtd:subagent-settled", { id });
 	};
 
+	const formatLine = (id: string, status: string, agent: string, model: string, cwd: string, task: string): string => {
+		const preview = task.replace(/\s+/g, " ");
+		const taskPreview = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview;
+		return `${id} | ${status} | ${agent} | ${model} | cwd=${cwd} | ${taskPreview}`;
+	};
+
+	const formatManaged = (managed: ManagedSubagent): string =>
+		formatLine(managed.id, managed.status, managed.agent, managed.model ?? "-", managed.cwd, managed.task);
+
+	const listSubagentLines = (): string[] => {
+		const activeIds = new Set(managedById.keys());
+		const lines: string[] = [];
+		for (const managed of managedById.values()) {
+			if (managed.status === "killed") continue;
+			lines.push(formatManaged(managed));
+		}
+		for (const record of listSubagentRecords()) {
+			if (activeIds.has(record.id) || record.status === "killed") continue;
+			let status: string;
+			if (!record.sessionFile || !fs.existsSync(record.sessionFile)) status = "missing";
+			else if (record.status === "failed") status = "failed";
+			else if (isOwnerAlive(record.owner) && record.status !== "stopped") status = record.status;
+			else status = "resumable";
+			lines.push(formatLine(record.id, status, record.agent, record.model ?? "-", record.cwd, record.task));
+		}
+		return lines;
+	};
+
+	// Implemented below after lifecycle helpers are initialized; command handlers run later.
+	let resumeManagedAgent: (id: string) => Promise<ManagedSubagent>;
+	let killSubagentById: (id: string) => Promise<string>;
+	let setSubagentModel: (id: string, provider: string, modelId: string) => Promise<string>;
+
+	pi.registerCommand("agents", {
+		description: "List and manage persistent subagents: /agents [list|resume <id>|kill <id>|model <id> <provider> <modelId>] (kill deletes permanently)",
+		handler: async (args, ctx) => {
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const action = parts[0] ?? "list";
+			try {
+				if (action === "list") {
+					const lines = listSubagentLines();
+					ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "No subagents recorded.", "info");
+					return;
+				}
+				if (action === "resume") {
+					const id = parts[1];
+					if (!id) throw new Error("Usage: /agents resume <id>");
+					if (managedById.has(id)) {
+						ctx.ui.notify(`Subagent ${id} is already active.`, "info");
+						return;
+					}
+					await resumeManagedAgent(id);
+					ctx.ui.notify(`Resumed subagent ${id}.`, "info");
+					return;
+				}
+				if (action === "kill") {
+					const id = parts[1];
+					if (!id) throw new Error("Usage: /agents kill <id>");
+					ctx.ui.notify(await killSubagentById(id), "info");
+					return;
+				}
+				if (action === "model") {
+					const [, id, provider, modelId] = parts;
+					if (!id || !provider || !modelId) throw new Error("Usage: /agents model <id> <provider> <modelId>");
+					const model = await setSubagentModel(id, provider, modelId);
+					ctx.ui.notify(`Model for subagent ${id} set to ${model}.`, "info");
+					return;
+				}
+				throw new Error("Usage: /agents [list|resume <id>|kill <id>|model <id> <provider> <modelId>]");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			}
+		},
+	});
+
 	const notifyParent = (managed: ManagedSubagent, body: string, isError: boolean): void => {
 		pi.sendMessage(
 			{
@@ -350,6 +490,26 @@ export default function (pi: ExtensionAPI) {
 			if (event.type !== "message_end") return;
 			const text = extractReportText(event.message);
 			if (text === null) return;
+			if (
+				managed.reportHandled ||
+				managed.status === "killed" ||
+				managed.status === "stopped" ||
+				managed.status === "failed"
+			) {
+				return;
+			}
+			managed.reportHandled = true;
+			managed.status = "stopped";
+			managed.abortController?.abort();
+			managed.abortController = null;
+			managed.stopPromise = (async () => {
+				try {
+					await stopManaged(managed, "stopped");
+				} finally {
+					managedById.delete(managed.id);
+					emitSettled(managed.id);
+				}
+			})().catch(() => {});
 			notifyParent(managed, text || "(no output)", false);
 		});
 	};
@@ -360,12 +520,17 @@ export default function (pi: ExtensionAPI) {
 		void (async () => {
 			try {
 				await promptManaged(managed, message, controller.signal);
-				if (managed.status === "killed") return;
+				if (managed.status === "killed" || managed.status === "stopped") return;
 				if (managed.result.stopReason === "aborted") managed.result.status = "aborted";
 				else if (managed.result.stopReason === "error") managed.result.status = "failed";
 				else managed.result.status = "completed";
 				managed.status = "idle";
 				managed.abortController = null;
+				try {
+					updateSubagentRecord(managed.id, { status: "idle" });
+				} catch {
+					/* ignore */
+				}
 				emitSettled(managed.id);
 				if (managed.result.status === "failed") {
 					const output = getFinalOutput(managed.result.messages.slice(startIndex));
@@ -376,17 +541,148 @@ export default function (pi: ExtensionAPI) {
 					);
 				}
 			} catch (error) {
-				if (managed.status === "killed") return;
+				if (managed.status === "killed" || managed.status === "stopped") return;
 				const text = error instanceof Error ? error.message : String(error);
 				const aborted = controller.signal.aborted || /aborted/i.test(text);
 				managed.result.errorMessage = text;
 				managed.result.status = aborted ? "aborted" : "failed";
 				managed.abortController = null;
-				await stopManaged(managed, aborted ? "killed" : "failed");
+				await stopManaged(managed, "failed");
 				emitSettled(managed.id);
 				notifyParent(managed, `Agent ${managed.result.status}: ${text}`, true);
 			}
 		})();
+	};
+
+	resumeManagedAgent = async (id: string): Promise<ManagedSubagent> => {
+		const existing = managedById.get(id);
+		if (existing) return existing;
+		const record = readSubagentRecord(id);
+		if (!record) throw new Error(`Unknown subagent: "${id}"`);
+		if (record.status === "killed") throw new Error(`Subagent ${id} was killed and cannot be resumed.`);
+		if (!record.sessionFile || !fs.existsSync(record.sessionFile)) {
+			throw new Error(`Subagent session file not found for ${id}.`);
+		}
+		const agent = loadUserAgents().find((candidate) => candidate.name === record.agent);
+		if (!agent) throw new Error(`Unknown agent: "${record.agent}".`);
+		const leaseToken = acquireSubagentLease(id);
+		if (!leaseToken) throw new Error(`Subagent ${id} is already active in another process.`);
+
+		const result: SingleResult = {
+			id,
+			agent: record.agent,
+			task: record.task,
+			status: "pending",
+			messages: [],
+		};
+		const managed: ManagedSubagent = {
+			id,
+			agent: record.agent,
+			task: record.task,
+			cwd: record.cwd,
+			status: "idle",
+			client: null,
+			result,
+			sessionFile: record.sessionFile,
+			model: record.model,
+			thinkingLevel: record.thinkingLevel,
+			tmpPromptDir: null,
+			tmpPromptPath: null,
+			abortController: null,
+			unsubscribeReport: null,
+			leaseToken,
+			reportHandled: false,
+			stopPromise: null,
+		};
+
+		try {
+			const args: string[] = ["--session", record.sessionFile, "--session-dir", getSubagentSessionsDir()];
+			if (record.model) args.push("--model", record.model);
+			if (record.thinkingLevel) args.push("--thinking", record.thinkingLevel);
+			if (agent.tools && agent.tools.length > 0) {
+				args.push("--tools", [...new Set([...agent.tools, "report_to_parent"])].join(","));
+			}
+			if (record.approveProject) args.push("--approve");
+			const systemPrompt = [agent.systemPrompt.trim(), SUBAGENT_SYSTEM_PROMPT].filter(Boolean).join("\n\n");
+			const tmp = await writePromptToTempFile(agent.name, systemPrompt);
+			managed.tmpPromptDir = tmp.dir;
+			managed.tmpPromptPath = tmp.filePath;
+			args.push("--append-system-prompt", tmp.filePath);
+			const cliPath = resolvePiCliPath();
+			if (!cliPath) throw new Error("Failed to locate the Pi CLI entry point for the subagent process");
+			const client = new RpcClient({ cliPath, cwd: record.cwd, args, env: { [SUBAGENT_CHILD_ENV]: "1" } });
+			managed.client = client;
+			managedById.set(id, managed);
+			await client.start();
+			const state = await client.getState();
+			if (state.sessionFile) managed.sessionFile = state.sessionFile;
+			attachReportListener(managed);
+			updateSubagentRecord(id, {
+				status: "idle",
+				owner: currentOwner(),
+				sessionFile: managed.sessionFile,
+			});
+			return managed;
+		} catch (error) {
+			managedById.delete(id);
+			const message = error instanceof Error ? error.message : String(error);
+			managed.result.errorMessage = message;
+			managed.result.status = "failed";
+			try {
+				await stopManaged(managed, "failed");
+			} catch {
+				/* ignore */
+			}
+			updateSubagentRecord(id, { status: record.status, owner: record.owner });
+			throw error instanceof Error ? error : new Error(message);
+		}
+	};
+
+	killSubagentById = async (id: string): Promise<string> => {
+		const pending = managedById.get(id)?.stopPromise;
+		if (pending) await pending;
+		const managed = managedById.get(id);
+		if (managed) {
+			managed.status = "killed";
+			managed.result.status = "aborted";
+			managed.result.errorMessage ||= "Subagent was killed";
+			managed.abortController?.abort();
+			managed.abortController = null;
+			await stopManaged(managed, "killed");
+			managedById.delete(id);
+			removeSubagentRecord(id);
+			emitSettled(id);
+			return `Killed subagent ${id}.`;
+		}
+		const record = readSubagentRecord(id);
+		if (!record) throw new Error(`Unknown subagent: "${id}"`);
+		if (isOwnerAlive(record.owner) && record.owner.pid !== process.pid) {
+			throw new Error(`Subagent ${id} is active in another process.`);
+		}
+		removeSubagentRecord(id);
+		emitSettled(id);
+		return `Killed subagent ${id}.`;
+	};
+
+	setSubagentModel = async (id: string, provider: string, modelId: string): Promise<string> => {
+		const normalizedProvider = provider.trim();
+		const normalizedModel = modelId.trim();
+		if (!normalizedProvider || !normalizedModel) throw new Error("provider and model_id are required.");
+		const managed = managedById.get(id);
+		const record = readSubagentRecord(id);
+		if (!managed && !record) throw new Error(`Unknown subagent: "${id}"`);
+		if (managed?.status === "killed" || record?.status === "killed") {
+			throw new Error(`Subagent ${id} was killed and its model cannot be changed.`);
+		}
+		const model = `${normalizedProvider}/${normalizedModel}`;
+		if (managed?.client) {
+			await managed.client.setModel(normalizedProvider, normalizedModel);
+			managed.model = model;
+			if (record) updateSubagentRecord(id, { model });
+		} else if (record) {
+			updateSubagentRecord(id, { model });
+		}
+		return model;
 	};
 
 	pi.on("tool_result", (event) => {
@@ -405,12 +701,16 @@ export default function (pi: ExtensionAPI) {
 		const managed = Array.from(managedById.values());
 		await Promise.all(
 			managed.map(async (item) => {
+				if (item.stopPromise) {
+					await item.stopPromise;
+					return;
+				}
 				if (item.client) {
-					item.status = "killed";
+					item.status = "stopped";
 					item.result.status = "aborted";
 					item.abortController?.abort();
 					item.abortController = null;
-					await stopManaged(item, "killed");
+					await stopManaged(item, "stopped");
 				}
 			}),
 		);
@@ -419,7 +719,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Start a subagent task. Returns a subagent ID immediately; the result arrives later as a message. Use send_message for follow-ups and manage_subagents to list or kill.`,
+		description: `Start a subagent task. Returns a subagent ID immediately; the result arrives later as a message. Use send_message for follow-ups and manage_subagents to list, resume, change model, or kill.`,
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -493,12 +793,21 @@ export default function (pi: ExtensionAPI) {
 		executionMode: "sequential",
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
-			const managed = managedById.get(params.subagent_id);
+			let managed = managedById.get(params.subagent_id);
+			if (managed?.stopPromise) {
+				await managed.stopPromise;
+				managed = managedById.get(params.subagent_id);
+			}
 			if (!managed) {
-				return {
-					content: [{ type: "text", text: `Unknown subagent: "${params.subagent_id}"` }],
-					details: { isError: true, subagent_id: params.subagent_id },
-				};
+				try {
+					managed = await resumeManagedAgent(params.subagent_id);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					return {
+						content: [{ type: "text", text: message }],
+						details: { isError: true, subagent_id: params.subagent_id },
+					};
+				}
 			}
 			if (managed.status === "killed" || managed.status === "failed" || !managed.client) {
 				return {
@@ -528,6 +837,11 @@ export default function (pi: ExtensionAPI) {
 			managed.result.status = "running";
 			managed.result.errorMessage = undefined;
 			managed.result.stopReason = undefined;
+			try {
+				updateSubagentRecord(managed.id, { status: "running", owner: currentOwner() });
+			} catch {
+				/* ignore */
+			}
 			runPromptInBackground(managed, params.message, startIndex);
 			return {
 				content: [{ type: "text", text: `Message sent to subagent ${managed.id}.` }],
@@ -559,24 +873,19 @@ export default function (pi: ExtensionAPI) {
 		name: "manage_subagents",
 		label: "Manage Subagents",
 		description:
-			"Manage subagents spawned in this session. action='list' shows subagent IDs and status; action='kill' stops one subagent by subagent_id.",
+			"Manage persistent subagents. action='list' shows IDs, status, agent, model, cwd, and task; action='kill' permanently stops and removes one; action='resume' reloads a saved session; action='set_model' changes model using subagent_id, provider, model_id.",
 		parameters: ManageSubagentsParams,
 		executionMode: "sequential",
 
 		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			if (params.action === "list") {
-				const entries = Array.from(managedById.values());
-				if (entries.length === 0) {
+				const lines = listSubagentLines();
+				if (lines.length === 0) {
 					return {
-						content: [{ type: "text", text: "No subagents in this session." }],
+						content: [{ type: "text", text: "No subagents recorded." }],
 						details: { isError: false, action: "list" },
 					};
 				}
-				const lines = entries.map((managed) => {
-					const preview = managed.task.replace(/\s+/g, " ");
-					const taskPreview = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview;
-					return `${managed.id} | ${managed.agent} | ${managed.status} | cwd=${managed.cwd} | ${taskPreview}`;
-				});
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
 					details: { isError: false, action: "list" },
@@ -586,34 +895,47 @@ export default function (pi: ExtensionAPI) {
 			const targetId = params.subagent_id?.trim();
 			if (!targetId) {
 				return {
-					content: [{ type: "text", text: "action='kill' requires subagent_id." }],
-					details: { isError: true, action: "kill" },
+					content: [{ type: "text", text: `action='${params.action}' requires subagent_id.` }],
+					details: { isError: true, action: params.action },
 				};
 			}
-			const managed = managedById.get(targetId);
-			if (!managed) {
+			try {
+				if (params.action === "resume") {
+					if (managedById.has(targetId)) {
+						return {
+							content: [{ type: "text", text: `Subagent ${targetId} is already active.` }],
+							details: { isError: false, action: "resume", subagent_id: targetId },
+						};
+					}
+					await resumeManagedAgent(targetId);
+					return {
+						content: [{ type: "text", text: `Resumed subagent ${targetId}.` }],
+						details: { isError: false, action: "resume", subagent_id: targetId },
+					};
+				}
+				if (params.action === "set_model") {
+					const provider = params.provider?.trim();
+					const modelId = params.model_id?.trim();
+					if (!provider || !modelId) {
+						throw new Error("action='set_model' requires provider and model_id.");
+					}
+					const model = await setSubagentModel(targetId, provider, modelId);
+					return {
+						content: [{ type: "text", text: `Model for subagent ${targetId} set to ${model}.` }],
+						details: { isError: false, action: "set_model", subagent_id: targetId, model },
+					};
+				}
+				const message = await killSubagentById(targetId);
 				return {
-					content: [{ type: "text", text: `Unknown subagent: "${targetId}"` }],
-					details: { isError: true, action: "kill", subagent_id: targetId },
+					content: [{ type: "text", text: message }],
+					details: { isError: false, action: "kill", subagent_id: targetId },
 				};
-			}
-			if (managed.status === "killed") {
+			} catch (error) {
 				return {
-					content: [{ type: "text", text: `Subagent ${managed.id} is already killed.` }],
-					details: { isError: false, action: "kill", subagent_id: managed.id },
+					content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+					details: { isError: true, action: params.action, subagent_id: targetId },
 				};
 			}
-			managed.status = "killed";
-			managed.result.status = "aborted";
-			managed.result.errorMessage ||= "Subagent was killed";
-			managed.abortController?.abort();
-			managed.abortController = null;
-			await stopManaged(managed, "killed");
-			emitSettled(managed.id);
-			return {
-				content: [{ type: "text", text: `Killed subagent ${managed.id}.` }],
-				details: { isError: false, action: "kill", subagent_id: managed.id },
-			};
 		},
 
 		renderCall(args, theme, _context) {
@@ -646,6 +968,7 @@ export default function (pi: ExtensionAPI) {
 						details: { isError: true },
 					};
 				}
+				pi.events.emit(SUBAGENT_REPORTING_EVENT);
 				pi.sendMessage(
 					{ customType: SUBAGENT_REPORT_TYPE, content: message, display: false },
 					{ triggerTurn: false },

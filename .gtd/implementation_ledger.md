@@ -1,0 +1,32 @@
+# Implementation Ledger
+
+- **Round 0 — Build Deviations**: None
+- **Verification**:
+  - **Baseline Checks**:
+    - `python3 -m unittest` -> `Ran 121 tests — OK (exit 0)`
+    - `python3 scripts/render_harness.py --validate` -> `OK: demo, antigravity-cli, codex, opencode, pi` (exit 0)
+    - `./install.sh --harness pi` -> `OK: pi`, `Rendered pi: 60 files`, `Installation complete!` (exit 0)
+    - Pi extension loader main/child -> `errors=0`, command `agents` registered, tools `subagent,send_message,manage_subagents` (+ `report_to_parent` in child), timer handlers `session_start,session_shutdown`
+    - Registry runtime check (`registry.ts`) -> lease acquire/exclusive reject/release, record save/read/list/update OK
+    - Timer restore check (`timer/index.ts`) -> past and future one-shot timers fire once, terminal-condition timer cancelled and remove entry appended, add+remove entry replayed absent OK
+    - RpcClient persistence check -> `--session-dir <dir> --session-id <id>` creates session file on first prompt; reopening with `--session <file> --session-dir <dir>` preserves same `sessionId` and `sessionFile` OK
+  - **Audit Budget**: `0` — no Boundary Auditor round dispatched.
+- **User Direction** (post-build update):
+  - **Directed**: `kill` permanently removes a subagent: stop live process, remove active handle, delete registry record/session/lock, hide legacy `killed` records from list, and never allow resume/message resurrection.
+  - **Reason**: User wants killed subagents gone from list/disk instead of remaining as terminal tombstones; resumable stopped/idle records remain the separate wakeable state.
+- **Post-Build Verification**:
+  - `python3 -m unittest` -> `Ran 121 tests — OK (exit 0)`
+  - `python3 scripts/render_harness.py --validate` -> all harnesses OK (exit 0)
+  - `./install.sh --harness pi` -> `OK: pi`, `Rendered pi: 60 files` (exit 0)
+  - Pi extension loader main/child -> `errors=0`, command `agents` registered (exit 0)
+  - Kill runtime checks -> dormant kill deleted record+session+lock; legacy killed hidden from list and deleted on kill; same-process stale killed deleted; another live process refused; path outside subagent sessions preserved; `kill semantics OK`
+- **User Direction** (auto-stop after report):
+  - **Directed**: Only implement items 1–3: auto-stop child after `report_to_parent`, discard pending timers/crons when it reports, and keep process alive waiting if it settles without reporting; do not touch RAM transcript limits, idle status sync, cross-process kill, legacy cleanup, or commit/push until done.
+  - **Reason**: User defined report as terminal for the run; pending timers/crons belong to the reported run and must vanish; no report means keep alive as before.
+- **Final Verification** (auto-stop/timer/no-report):
+  - `python3 -m unittest` -> `Ran 121 tests — OK (exit 0)`
+  - `python3 scripts/render_harness.py --validate` -> all harnesses OK (exit 0)
+  - `./install.sh --harness pi` -> `OK: pi`, `Rendered pi: 60 files` (exit 0)
+  - Pi loader main/child -> `errors=0`, command `agents` registered, timer handlers `session_start,session_shutdown` (exit 0)
+  - Timer report/no-report checks -> report event appended removes for timer+cron, rejected new schedule/cron, neither fired; no-report timer fired once `timer report/no-report behavior OK`
+  - Subagent runtime checks (fake RPC) -> no-report process stayed alive in `idle`; report stopped process, sent one result, record listed `resumable`; `send_message` respawned from session; kill cleanup OK `subagent auto-stop/report/no-report behavior OK`
