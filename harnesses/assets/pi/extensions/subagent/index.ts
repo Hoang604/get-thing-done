@@ -308,7 +308,8 @@ async function createManagedAgent(
 		status: "running",
 		messages: [],
 	};
-	const args: string[] = ["--session-dir", getSubagentSessionsDir(), "--session-id", id];
+	const sessionFile = path.join(getSubagentSessionsDir(), `${id}.jsonl`);
+	const args: string[] = ["--session", sessionFile, "--session-dir", getSubagentSessionsDir()];
 	const model = agent.model ?? dispatchDefaults.model;
 	const thinkingLevel = agent.model ? undefined : dispatchDefaults.thinkingLevel;
 	if (model) args.push("--model", model);

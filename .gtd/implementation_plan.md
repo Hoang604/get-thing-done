@@ -87,7 +87,7 @@
     export function releaseSubagentLease(id: string, token: string): void;
     ```
   - **Subagent lifecycle contract — [index.ts](file:///home/hoang/agent_develop/get-thing-done/harnesses/assets/pi/extensions/subagent/index.ts):**
-    - `createManagedAgent`: acquire lease; create persistent child with `["--session-dir", getSubagentSessionsDir(), "--session-id", id]`; after `client.start()` call `getState()`; require `sessionFile`; save record running; on failure stop/release/update failed.
+    - `createManagedAgent`: acquire lease; create persistent child with `["--session", path.join(getSubagentSessionsDir(), `${id}.jsonl`), "--session-dir", getSubagentSessionsDir()]` (avoids Pi CLI `--session-id` warning); after `client.start()` call `getState()`; require `sessionFile`; save record running; on failure stop/release/update failed.
     - `stopManaged(managed, status)`: detach report listener, stop client, cleanup temp prompt, release lease, update record to status (`failed`/`stopped`; `killed` is only transient before deletion).
     - `session_shutdown`: for each live child set status `stopped`, abort pending, stop process, release lease; preserve session record for resume.
     - `killSubagentById(id)`: active handle stops, is removed from `managedById`, and its registry record/session/lock are deleted; dormant record is deleted only when no other live process owns it; legacy `killed` records are hidden from list and deleted on kill; `gtd:subagent-settled` emitted.
