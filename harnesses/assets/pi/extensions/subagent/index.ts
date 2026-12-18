@@ -24,6 +24,10 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, loadUserAgents } from "./agents.ts";
 
+const SUBAGENT_CHILD_ENV = "PI_SUBAGENT_CHILD";
+const SUBAGENT_REPORT_TYPE = "subagent-report";
+const SUBAGENT_SYSTEM_PROMPT = `You are a subagent working under a parent agent. Your final response is not delivered to the parent; use the report_to_parent tool to deliver your final result. Call report_to_parent only when your assigned task is fully complete, or when you are blocked and need a decision from the parent. Do not call it for intermediate progress, status updates, timer waits, or nested subagent waits; continue working silently through those states.`;
+
 type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 
 interface SingleResult {
@@ -52,11 +56,16 @@ interface ManagedSubagent {
 	tmpPromptDir: string | null;
 	tmpPromptPath: string | null;
 	abortController: AbortController | null;
+	unsubscribeReport: (() => void) | null;
 }
 
 const SubagentParams = Type.Object({
 	agent: Type.String({ description: "Name of the agent to invoke from ~/.pi/agent/agents" }),
 	task: Type.String({ description: "Task to delegate to the subagent" }),
+});
+
+const ReportToParentParams = Type.Object({
+	message: Type.String({ description: "Final result or blocker to send to the parent agent" }),
 });
 
 const SendMessageParams = Type.Object({
@@ -158,6 +167,8 @@ function cleanupManagedTempFiles(managed: ManagedSubagent): void {
 async function stopManaged(managed: ManagedSubagent, status: "failed" | "killed"): Promise<void> {
 	const client = managed.client;
 	managed.client = null;
+	managed.unsubscribeReport?.();
+	managed.unsubscribeReport = null;
 	if (client) {
 		try {
 			await client.abort();
@@ -261,7 +272,7 @@ async function createManagedAgent(
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
 	if (!agent.model && dispatchDefaults.thinkingLevel) args.push("--thinking", dispatchDefaults.thinkingLevel);
-	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+	if (agent.tools && agent.tools.length > 0) args.push("--tools", [...new Set([...agent.tools, "report_to_parent"])].join(","));
 	if (approveProject) args.push("--approve");
 
 	const managed: ManagedSubagent = {
@@ -275,18 +286,18 @@ async function createManagedAgent(
 		tmpPromptDir: null,
 		tmpPromptPath: null,
 		abortController: null,
+		unsubscribeReport: null,
 	};
 
 	try {
-		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-			managed.tmpPromptDir = tmp.dir;
-			managed.tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmp.filePath);
-		}
+		const systemPrompt = [agent.systemPrompt.trim(), SUBAGENT_SYSTEM_PROMPT].filter(Boolean).join("\n\n");
+		const tmp = await writePromptToTempFile(agent.name, systemPrompt);
+		managed.tmpPromptDir = tmp.dir;
+		managed.tmpPromptPath = tmp.filePath;
+		args.push("--append-system-prompt", tmp.filePath);
 		const cliPath = resolvePiCliPath();
 		if (!cliPath) throw new Error("Failed to locate the Pi CLI entry point for the subagent process");
-		const client = new RpcClient({ cliPath, cwd, args });
+		const client = new RpcClient({ cliPath, cwd, args, env: { [SUBAGENT_CHILD_ENV]: "1" } });
 		managed.client = client;
 		await client.start();
 		return managed;
@@ -298,18 +309,29 @@ async function createManagedAgent(
 	}
 }
 
+function extractReportText(message: unknown): string | null {
+	if (typeof message !== "object" || message === null) return null;
+	if (!("role" in message) || message.role !== "custom") return null;
+	if (!("customType" in message) || message.customType !== SUBAGENT_REPORT_TYPE) return null;
+	const content = "content" in message ? message.content : undefined;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return null;
+	return content
+		.map((part) => {
+			if (typeof part !== "object" || part === null) return "";
+			if (!("type" in part) || part.type !== "text") return "";
+			return "text" in part && typeof part.text === "string" ? part.text : "";
+		})
+		.join("");
+}
+
 export default function (pi: ExtensionAPI) {
 	const managedById = new Map<string, ManagedSubagent>();
 	const emitSettled = (id: string) => {
 		pi.events.emit("gtd:subagent-settled", { id });
 	};
 
-	const notifyParent = (managed: ManagedSubagent, startIndex: number): void => {
-		const output = getFinalOutput(managed.result.messages.slice(startIndex));
-		const isError = managed.result.status !== "completed";
-		const body = isError
-			? `Agent ${managed.result.stopReason || managed.result.status}: ${managed.result.errorMessage || output || "(no output)"}`
-			: output || "(no output)";
+	const notifyParent = (managed: ManagedSubagent, body: string, isError: boolean): void => {
 		pi.sendMessage(
 			{
 				customType: "subagent-result",
@@ -319,6 +341,17 @@ export default function (pi: ExtensionAPI) {
 			},
 			{ triggerTurn: true, deliverAs: "followUp" },
 		);
+	};
+
+	const attachReportListener = (managed: ManagedSubagent): void => {
+		const client = managed.client;
+		if (!client) return;
+		managed.unsubscribeReport = client.onEvent((event) => {
+			if (event.type !== "message_end") return;
+			const text = extractReportText(event.message);
+			if (text === null) return;
+			notifyParent(managed, text || "(no output)", false);
+		});
 	};
 
 	const runPromptInBackground = (managed: ManagedSubagent, message: string, startIndex: number): void => {
@@ -334,7 +367,14 @@ export default function (pi: ExtensionAPI) {
 				managed.status = "idle";
 				managed.abortController = null;
 				emitSettled(managed.id);
-				notifyParent(managed, startIndex);
+				if (managed.result.status === "failed") {
+					const output = getFinalOutput(managed.result.messages.slice(startIndex));
+					notifyParent(
+						managed,
+						`Agent ${managed.result.stopReason || managed.result.status}: ${managed.result.errorMessage || output || "(no output)"}`,
+						true,
+					);
+				}
 			} catch (error) {
 				if (managed.status === "killed") return;
 				const text = error instanceof Error ? error.message : String(error);
@@ -344,7 +384,7 @@ export default function (pi: ExtensionAPI) {
 				managed.abortController = null;
 				await stopManaged(managed, aborted ? "killed" : "failed");
 				emitSettled(managed.id);
-				notifyParent(managed, startIndex);
+				notifyParent(managed, `Agent ${managed.result.status}: ${text}`, true);
 			}
 		})();
 	};
@@ -421,6 +461,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 			managedById.set(managed.id, managed);
+			attachReportListener(managed);
 			runPromptInBackground(managed, `Task: ${params.task}`, 0);
 			return {
 				content: [{ type: "text", text: `Subagent running.\n\nSubagent ID: ${managed.id}` }],
@@ -587,4 +628,50 @@ export default function (pi: ExtensionAPI) {
 			return new Text(theme.fg("toolOutput", text?.type === "text" ? text.text : "(no output)"), 0, 0);
 		},
 	});
+
+	if (process.env[SUBAGENT_CHILD_ENV] === "1") {
+		pi.registerTool({
+			name: "report_to_parent",
+			label: "Report to Parent",
+			description:
+				"Send the final result or blocker to the parent agent. Call only when the task is fully complete or when blocked and needing input from the parent; never for intermediate progress or waiting states.",
+			parameters: ReportToParentParams,
+			executionMode: "sequential",
+
+			async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+				const message = params.message.trim();
+				if (message.length === 0) {
+					return {
+						content: [{ type: "text", text: "Report message must not be empty." }],
+						details: { isError: true },
+					};
+				}
+				pi.sendMessage(
+					{ customType: SUBAGENT_REPORT_TYPE, content: message, display: false },
+					{ triggerTurn: false },
+				);
+				return {
+					content: [{ type: "text", text: "Reported final result to parent." }],
+					details: { isError: false },
+				};
+			},
+
+			renderCall(args, theme, _context) {
+				const preview =
+					typeof args.message === "string" && args.message.length > 60
+						? `${args.message.slice(0, 60)}...`
+						: (args.message ?? "...");
+				return new Text(
+					theme.fg("toolTitle", theme.bold("report_to_parent ")) + `\n  ${theme.fg("dim", preview)}`,
+					0,
+					0,
+				);
+			},
+
+			renderResult(result, _options, theme, _context) {
+				const text = result.content[0];
+				return new Text(theme.fg("toolOutput", text?.type === "text" ? text.text : "(no output)"), 0, 0);
+			},
+		});
+	}
 }
