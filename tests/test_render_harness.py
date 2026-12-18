@@ -496,6 +496,37 @@ class TestRenderHarness(unittest.TestCase):
             # Repo-local .agents/skills/add-harness must NEVER be copied to $HOME/.agents.
             self.assertFalse((fake_home / ".agents").exists())
 
+    def test_clean_install_and_install_pi_in_isolated_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            legacy_skill = fake_home / ".agents/skills/stale/SKILL.md"
+            legacy_skill.parent.mkdir(parents=True)
+            legacy_skill.write_text("legacy", encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(REPO_ROOT / "clean_install.sh"),
+                    "--harness",
+                    "pi",
+                    "--home",
+                    str(fake_home),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertFalse((fake_home / ".agents/skills").exists())
+            self.assertTrue((fake_home / ".pi/agent/AGENTS.md").is_file())
+            self.assertTrue((fake_home / ".pi/agent/skills/spawn-subagent/SKILL.md").is_file())
+            self.assertTrue((fake_home / ".pi/agent/skills/propose-architecture/SKILL.md").is_file())
+            self.assertTrue((fake_home / ".pi/agent/extensions/subagent/index.ts").is_file())
+            self.assertTrue((fake_home / ".pi/agent/extensions/subagent/agents.ts").is_file())
+            self.assertTrue((fake_home / ".pi/agent/extensions/ask-question/index.ts").is_file())
+            self.assertTrue((fake_home / ".pi/agent/agents/self.md").is_file())
+
     def test_render_template_expands_partials_with_indentation_nesting_and_capability_gating(
         self,
     ) -> None:

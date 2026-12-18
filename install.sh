@@ -269,5 +269,31 @@ PYEOF
     fi
 fi
 
+# 6. Install Pi extensions and agents when the pi harness is selected.
+PI_ASSETS_DIR="$SCRIPT_DIR/harnesses/assets/pi"
+if has_harness "pi" && [ -d "$PI_ASSETS_DIR" ]; then
+    PI_AGENT_DIR="$TARGET_HOME/.pi/agent"
+
+    if [ -d "$PI_ASSETS_DIR/extensions" ]; then
+        echo "  Installing Pi extensions -> $PI_AGENT_DIR/extensions"
+        mkdir -p "$PI_AGENT_DIR/extensions"
+        for ext_dir in "$PI_ASSETS_DIR/extensions"/*; do
+            [ -d "$ext_dir" ] || continue
+            ext_name="$(basename "$ext_dir")"
+            rm -rf "$PI_AGENT_DIR/extensions/$ext_name"
+            cp -r "$ext_dir" "$PI_AGENT_DIR/extensions/$ext_name"
+        done
+    fi
+
+    if [ -d "$PI_ASSETS_DIR/agents" ]; then
+        echo "  Installing Pi agents -> $PI_AGENT_DIR/agents"
+        mkdir -p "$PI_AGENT_DIR/agents"
+        for agent_file in "$PI_ASSETS_DIR/agents"/*.md; do
+            [ -e "$agent_file" ] || continue
+            cp "$agent_file" "$PI_AGENT_DIR/agents/$(basename "$agent_file")"
+        done
+    fi
+fi
+
 echo ""
 echo "✓ Installation complete! (Harnesses: ${SELECTED_HARNESSES[*]})"

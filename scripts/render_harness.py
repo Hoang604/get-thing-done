@@ -103,6 +103,7 @@ class InstallConfig:
     plugins_dir: str | None
     # None when the harness does not install a rendered global rules file.
     rules_file: str | None
+    exclude_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ class RenderReport:
     harness_id: str
     written_files: tuple[Path, ...]
     skipped_skills: tuple[tuple[str, tuple[str, ...]], ...]
+    excluded_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -383,6 +385,17 @@ def load_harness(harness_path: Path, schema: HarnessSchema) -> HarnessConfig:
                 rules_file_obj, f"{harness_path}:install.rules_file", errors
             )
 
+        exclude_obj = install_raw.get("exclude_skills", [])
+        exclude_skills: list[str] = []
+        if not isinstance(exclude_obj, list) or not all(
+            isinstance(x, str) and x.strip() for x in exclude_obj
+        ):
+            errors.append(
+                f"{harness_path}:install.exclude_skills must be a list of non-empty strings"
+            )
+        else:
+            exclude_skills = list(dict.fromkeys(x.strip() for x in exclude_obj))
+
         # Validate path syntax eagerly against a synthetic home directory.
         synthetic_home = Path("/__gtd_home__")
         for label, raw_p in (
@@ -402,6 +415,7 @@ def load_harness(harness_path: Path, schema: HarnessSchema) -> HarnessConfig:
                 plugins_mode=plugins_mode,
                 plugins_dir=plugins_dir,
                 rules_file=rules_file,
+                exclude_skills=tuple(exclude_skills),
             )
 
     fm_raw = _require_mapping(data.get("frontmatter"), f"{harness_path}:frontmatter", errors)
@@ -1276,12 +1290,19 @@ def render_harness(
 
     written: list[Path] = []
     skipped: list[tuple[str, tuple[str, ...]]] = []
+    excluded_names = set(harness.install.exclude_skills)
+    excluded_report: list[str] = []
     installed_flat_skill_names: set[str] = set()
 
     # 1. Core skills
     skills_dst.mkdir(parents=True, exist_ok=True)
     for skill_dir in _iter_skill_dirs(src_dir / "skills"):
         target = skills_dst / skill_dir.name
+        if skill_dir.name in excluded_names:
+            if target.exists():
+                shutil.rmtree(target)
+            excluded_report.append(skill_dir.name)
+            continue
         rendered = _render_skill_tree(
             skill_dir,
             target,
@@ -1314,6 +1335,10 @@ def render_harness(
                 written.append(manifest_dst)
 
                 for skill_dir in _iter_skill_dirs(plugin_dir / "skills"):
+                    if skill_dir.name in excluded_names:
+                        if skill_dir.name not in excluded_report:
+                            excluded_report.append(skill_dir.name)
+                        continue
                     # Remove stale core-skill copy if a skill was migrated into a plugin.
                     stale_core = skills_dst / skill_dir.name
                     if stale_core.exists() and skill_dir.name not in installed_flat_skill_names:
@@ -1334,6 +1359,13 @@ def render_harness(
                 if _read_plugin_disabled(plugin_dir):
                     continue
                 for skill_dir in _iter_skill_dirs(plugin_dir / "skills"):
+                    if skill_dir.name in excluded_names:
+                        target = skills_dst / skill_dir.name
+                        if target.exists():
+                            shutil.rmtree(target)
+                        if skill_dir.name not in excluded_report:
+                            excluded_report.append(skill_dir.name)
+                        continue
                     if skill_dir.name in installed_flat_skill_names:
                         raise ValidationError(
                             [
@@ -1376,6 +1408,7 @@ def render_harness(
         harness_id=harness.id,
         written_files=tuple(written),
         skipped_skills=tuple(skipped),
+        excluded_skills=tuple(excluded_report),
     )
 
 
@@ -1467,7 +1500,10 @@ def main(argv: list[str] | None = None) -> int:
             for manifest_path in targets:
                 harness = load_harness(manifest_path, schema)
                 # Verify full rendering in-memory / temp dry-run catches any runtime collision.
+                excluded_names = set(harness.install.exclude_skills)
                 for skill_dir in _iter_skill_dirs(args.src_dir / "skills"):
+                    if skill_dir.name in excluded_names:
+                        continue
                     req = _skill_required_capabilities(skill_dir, schema)
                     if all(harness.capabilities.get(c, False) for c in req):
                         inherited = schema.expand_capabilities(req)
@@ -1486,7 +1522,8 @@ def main(argv: list[str] | None = None) -> int:
                     seen_flat: set[str] = {
                         d.name
                         for d in _iter_skill_dirs(args.src_dir / "skills")
-                        if all(
+                        if d.name not in excluded_names
+                        and all(
                             harness.capabilities.get(c, False)
                             for c in _skill_required_capabilities(d, schema)
                         )
@@ -1497,6 +1534,8 @@ def main(argv: list[str] | None = None) -> int:
                         ):
                             continue
                         for skill_dir in _iter_skill_dirs(plugin_dir / "skills"):
+                            if skill_dir.name in excluded_names:
+                                continue
                             req = _skill_required_capabilities(skill_dir, schema)
                             if not all(harness.capabilities.get(c, False) for c in req):
                                 continue
@@ -1564,6 +1603,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(
                         f"  Skipped skill '{skill_name}' (missing capabilities: {', '.join(missing_caps)})"
                     )
+                for skill_name in report.excluded_skills:
+                    print(f"  Excluded skill '{skill_name}' (harness manifest)")
             return 0
 
         # --render
@@ -1574,6 +1615,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"  Skipped skill '{skill_name}' (missing capabilities: {', '.join(missing_caps)})"
                 )
+            for skill_name in report.excluded_skills:
+                print(f"  Excluded skill '{skill_name}' (harness manifest)")
         return 0
     except ValidationError as exc:
         print(f"Validation error:\n{exc}", file=sys.stderr)

@@ -12,7 +12,6 @@ emit_context() {
 
 case "$event" in
   PostModelRequest)
-    python3 "$(dirname "$0")/loop_hook.py" record <<<"$input" >/dev/null
     python3 "$tracker" record <<<"$input" >/dev/null
     exit 0
     ;;
@@ -60,7 +59,6 @@ EOF
     python3 "$tracker" compact <<<"$input" >/dev/null
     ;;
   UserPromptSubmit)
-    python3 "$(dirname "$0")/loop_hook.py" prompt <<<"$input" >/dev/null
     action=$(python3 "$tracker" prompt <<<"$input")
     [[ "$action" == "inject" ]] || exit 0
     ;;
@@ -70,9 +68,6 @@ EOF
       printf '%s\n' "$decision"
       exit 0
     fi
-    decision=$(python3 "$(dirname "$0")/loop_hook.py" stop <<<"$input")
-    [[ $(jq -r '.decision // empty' <<<"$decision") == "block" ]] || exit 0
-    printf '%s\n' "$decision"
     exit 0
     ;;
   *)

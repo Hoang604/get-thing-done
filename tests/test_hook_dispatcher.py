@@ -14,7 +14,6 @@ import compact_threshold_tracker
 import context_budget_guard
 import decision_harvester_hook
 import hook_dispatcher
-import loop_hook
 import read_file_guard
 import skill_usage_tracker
 import worktree_isolation_guard
@@ -35,7 +34,6 @@ class TestHookDispatcher(unittest.TestCase):
         self.read_dir = self.root / "read_state"
         self.wt_dir = self.root / "wt_state"
         self.harvester_dir = self.root / "harvester_state"
-        self.loop_dir = self.root / "loop_state"
         self.skill_dir = self.root / "skill_state"
         self.skill_usage_md = self.root / "skill_usage.md"
 
@@ -55,7 +53,6 @@ class TestHookDispatcher(unittest.TestCase):
             mock.patch.object(worktree_isolation_guard, "DEFAULT_STATE_DIR", self.wt_dir),
             mock.patch.object(decision_harvester_hook, "DEFAULT_STATE_DIR", self.harvester_dir),
             mock.patch.object(decision_harvester_hook, "DEFAULT_COMPACT_STATE_DIR", self.compact_dir),
-            mock.patch.object(loop_hook, "DEFAULT_STATE_DIR", self.loop_dir),
             mock.patch.object(skill_usage_tracker, "DEFAULT_STATE_DIR", self.skill_dir),
             mock.patch.object(skill_usage_tracker, "DEFAULT_USAGE_FILE", self.skill_usage_md),
         ]

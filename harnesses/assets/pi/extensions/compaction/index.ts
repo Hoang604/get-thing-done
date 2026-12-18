@@ -1,0 +1,243 @@
+// Replaces Pi's default compaction prompt with the GTD protocol and reloads active skill files after compaction.
+
+import { readFile, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { contentText, uuidv7 } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, getAgentDir, loadSkills, serializeConversation } from "@earendil-works/pi-coding-agent";
+
+const COMPACTION_SYSTEM_PROMPT = `You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a GTD state-handoff summary following the exact format specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
+
+const COMPACTION_RULE = `Write a state handoff passing the cold read—using strictly the active-skills block and the two sections below—so a fresh turn seeing the current system/user rules, this summary, the active-skill files listed in <active-skills>, and disk files can continue without asking back or repeating work. Record only volatile state not already on disk, pointing to governing skills and guiding documents on disk rather than restating their contents. When a user message triggered /compact, apply inside the summary only directives that govern which context survives compaction, and for any question or task deliverable in that message preserve only the volatile facts the revived turn needs to execute it—never answer questions or execute task deliverables inside the summary:
+
+Write a <active-skills> block containing <file>absolute path</file> entries: for every skill whose instructions currently govern remaining work, include the absolute path of its SKILL.md, and include the absolute path of every reference file whose contents currently directly govern how the remaining work is executed or decided. When none applies, write <active-skills></active-skills>.
+
+### 1. Context for governing user requests
+Identify each user request that still governs remaining work, write its requirement text in full, and under each state what the user was replying to and expand every reference or attachment from the summarized conversation into its full concrete content (omitting superseded or completed requests).
+
+### 2. Settled state and open work
+Record every live subagent or background-task handle, unresolved failure, and falsified approach with the evidence that ruled it out (omitting resolved transient errors), together with workspace state by regime:
+- **When** the governing skill defines compaction state rules: follow that skill's rules.
+- **When** a guiding document on disk defines the work: record only the progress cursor (completed milestones, steps, and \`file:line\` edits on disk, plus post-save distilled code findings or deviations not yet written to disk) and reference the guiding document path for remaining work without restating or summarizing uncompleted steps.
+- **When** no guiding document exists on disk: assert as settled only completed disk edits, explicit user decisions not already recorded in Section 1, every verified runtime observation not on disk, and every conclusion, contract, and \`file:line\` site distilled from already-inspected target code slices that remaining work needs to decide, rule, plan, or answer without re-running or re-opening them; record any unverified conclusion as an open claim under judgment with its observations so far; and carry over any open target category in the user's own words with where its members live, separating already-inspected members from the open search rather than listing found members as if complete.`;
+
+const UPDATE_RULE = `Update the existing structured summary with new information from the conversation above while keeping the same format.
+
+Rules:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE Section 2 as work completes and new work appears
+- UPDATE <active-skills> so it lists only the skill and reference files whose contents currently govern remaining work
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it`;
+
+const MAX_ACTIVE_SKILL_FILES = 32;
+
+interface ActiveSkillFile {
+	path: string;
+	content: string;
+}
+
+interface DiscoveredSkillRoot {
+	skillFile: string;
+	referencesDir: string;
+}
+
+function decodeXmlText(value: string): string {
+	return value
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&quot;", '"')
+		.replaceAll("&apos;", "'")
+		.replaceAll("&amp;", "&");
+}
+
+function parseActiveSkillPaths(summary: string): string[] | null {
+	const block = summary.match(/<active-skills>([\s\S]*?)<\/active-skills>/);
+	if (!block) return null;
+	const inner = block[1];
+	const filePattern = /<file>\s*([\s\S]*?)\s*<\/file>/g;
+	const paths: string[] = [];
+	for (const match of inner.matchAll(filePattern)) {
+		const value = match[1].trim();
+		if (value.length === 0) {
+			throw new Error("Compaction summary <active-skills> contains an empty <file> entry");
+		}
+		paths.push(decodeXmlText(value));
+	}
+	if (inner.replace(filePattern, "").trim().length > 0) {
+		throw new Error("Compaction summary <active-skills> block contains content outside <file> entries");
+	}
+	if (paths.length > MAX_ACTIVE_SKILL_FILES) {
+		throw new Error(`Compaction summary lists ${paths.length} active skill files, exceeding the limit of ${MAX_ACTIVE_SKILL_FILES}`);
+	}
+	return paths;
+}
+
+function isWithin(root: string, target: string): boolean {
+	const rel = relative(root, target);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+async function loadActiveSkillFiles(paths: string[], cwd: string): Promise<ActiveSkillFile[]> {
+	const discovered = loadSkills({ cwd, agentDir: getAgentDir(), skillPaths: [], includeDefaults: true }).skills;
+	const roots: DiscoveredSkillRoot[] = await Promise.all(
+		discovered.map(async (skill) => {
+			const baseDir = await realpath(skill.baseDir);
+			return {
+				skillFile: await realpath(skill.filePath),
+				referencesDir: join(baseDir, "references"),
+			};
+		}),
+	);
+
+	const seen = new Set<string>();
+	const files: ActiveSkillFile[] = [];
+	for (const requestedPath of paths) {
+		if (!isAbsolute(requestedPath)) {
+			throw new Error(`Active skill path must be absolute: ${requestedPath}`);
+		}
+		let resolvedPath: string;
+		try {
+			resolvedPath = await realpath(requestedPath);
+		} catch {
+			throw new Error(`Active skill file does not exist: ${requestedPath}`);
+		}
+		const fileStat = await stat(resolvedPath);
+		if (!fileStat.isFile()) {
+			throw new Error(`Active skill path is not a regular file: ${requestedPath}`);
+		}
+		const allowed = roots.some(
+			(root) => resolvedPath === root.skillFile || isWithin(root.referencesDir, resolvedPath),
+		);
+		if (!allowed) {
+			throw new Error(`Active skill path is not a discovered SKILL.md or reference file: ${requestedPath}`);
+		}
+		if (seen.has(resolvedPath)) continue;
+		seen.add(resolvedPath);
+		files.push({ path: resolvedPath, content: await readFile(resolvedPath, "utf8") });
+	}
+	return files;
+}
+
+function formatActiveSkillFiles(files: ActiveSkillFile[]): string {
+	const sections = files.map((file) => `### ${file.path}\n\n${file.content}`);
+	return `Active skill files:\n\n${sections.join("\n\n")}`;
+}
+
+function buildSummaryPrompt(
+	conversationText: string,
+	previousSummary: string | undefined,
+	customInstructions: string | undefined,
+): string {
+	let prompt = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (previousSummary !== undefined) {
+		prompt += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
+	}
+	prompt += COMPACTION_RULE;
+	if (previousSummary !== undefined) {
+		prompt += `\n\n${UPDATE_RULE}`;
+	}
+	if (customInstructions !== undefined && customInstructions.length > 0) {
+		prompt += `\n\nAdditional focus: ${customInstructions}`;
+	}
+	return prompt;
+}
+
+export default function compactionExtension(pi: ExtensionAPI): void {
+	pi.on("session_before_compact", async (event, ctx) => {
+		const model = ctx.model;
+		if (!model) {
+			throw new Error("Cannot run GTD compaction: no active model is selected");
+		}
+
+		const { preparation, customInstructions, signal } = event;
+		const discardedMessages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
+		const conversationText = serializeConversation(convertToLlm(discardedMessages));
+		const prompt = buildSummaryPrompt(conversationText, preparation.previousSummary, customInstructions);
+
+		const response = await ctx.modelRegistry.complete(
+			model,
+			{
+				systemPrompt: COMPACTION_SYSTEM_PROMPT,
+				messages: [
+					{
+						role: "user",
+						content: [{ type: "text", text: prompt }],
+						timestamp: Date.now(),
+					},
+				],
+			},
+			{
+				signal,
+				cacheRetention: "none",
+				sessionId: uuidv7(),
+			},
+		);
+
+		if (signal.aborted) {
+			throw new Error("Compaction cancelled");
+		}
+		if (response.stopReason === "error") {
+			throw new Error(`GTD compaction summarization failed: ${response.errorMessage ?? "Unknown error"}`);
+		}
+		if (response.stopReason === "length") {
+			throw new Error("GTD compaction summarization failed: generation hit the token cap and the summary is incomplete");
+		}
+		if (response.content.some((block) => block.type === "toolCall")) {
+			throw new Error("GTD compaction summarization attempted to call a tool");
+		}
+
+		const summary = contentText(response.content).trim();
+		if (summary.length === 0) {
+			throw new Error("GTD compaction summarization returned an empty summary");
+		}
+		const activeSkillPaths = parseActiveSkillPaths(summary);
+		if (activeSkillPaths === null) {
+			throw new Error("GTD compaction summary is missing an <active-skills> block");
+		}
+		await loadActiveSkillFiles(activeSkillPaths, ctx.cwd);
+
+		return {
+			compaction: {
+				summary,
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				usage: response.usage,
+			},
+		};
+	});
+
+	pi.on("context", async (event, ctx) => {
+		const summaryIndex = event.messages.findIndex((message) => message.role === "compactionSummary");
+		if (summaryIndex === -1) return;
+		const summaryMessage = event.messages[summaryIndex];
+		if (summaryMessage.role !== "compactionSummary") return;
+		const paths = parseActiveSkillPaths(summaryMessage.summary);
+		if (paths === null || paths.length === 0) return;
+		if (
+			event.messages.some(
+				(message) => message.role === "custom" && message.customType === "gtd-active-skills",
+			)
+		) {
+			return;
+		}
+		const files = await loadActiveSkillFiles(paths, ctx.cwd);
+		const injectedMessage = {
+			role: "custom" as const,
+			customType: "gtd-active-skills",
+			content: formatActiveSkillFiles(files),
+			display: false,
+			timestamp: Date.now(),
+		};
+		return {
+			messages: [
+				...event.messages.slice(0, summaryIndex + 1),
+				injectedMessage,
+				...event.messages.slice(summaryIndex + 1),
+			],
+		};
+	});
+}

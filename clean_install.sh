@@ -86,6 +86,25 @@ if has_harness "antigravity-cli"; then
     done
 fi
 
+if has_harness "pi"; then
+    LEGACY_PATHS=(
+        "$TARGET_HOME/.agents/skills"
+        "$TARGET_HOME/.pi/agent/extensions/subagent"
+        "$TARGET_HOME/.pi/agent/extensions/ask-question"
+        "$TARGET_HOME/.pi/agent/extensions/compaction"
+        "$TARGET_HOME/.pi/agent/extensions/timer"
+        "$TARGET_HOME/.pi/agent/extensions/gtd-hooks"
+        "$TARGET_HOME/.pi/agent/extensions/footer"
+        "$TARGET_HOME/.pi/agent/agents/self.md"
+    )
+    for path in "${LEGACY_PATHS[@]}"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            echo "  Removing legacy: $path"
+            rm -rf "$path"
+        fi
+    done
+fi
+
 echo ""
 echo "=== Step 2: Rendering and installing current repository ==="
 "$SCRIPT_DIR/install.sh" "${FORWARD_ARGS[@]}"

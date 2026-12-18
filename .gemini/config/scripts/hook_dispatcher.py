@@ -18,7 +18,6 @@ if str(SCRIPT_DIR) not in sys.path:
 import compact_threshold_tracker
 import context_budget_guard
 import decision_harvester_hook
-import loop_hook
 import read_file_guard
 import run_command_wait_hook
 import shell_command_guard
@@ -141,11 +140,6 @@ def dispatch_pre_invocation(payload: dict[str, object]) -> dict[str, object]:
         active_view=active_view,
     )
     _collect_inject_steps(inject_steps, skill_res)
-
-    loop_res: dict[str, object] = loop_hook.evaluate_pre_invocation(
-        payload, state_dir=loop_hook.DEFAULT_STATE_DIR
-    )
-    _collect_inject_steps(inject_steps, loop_res)
 
     workspace_root: Path = decision_harvester_hook.resolve_workspace_root(
         payload,
@@ -386,12 +380,6 @@ def dispatch_stop(payload: dict[str, object]) -> dict[str, object]:
     )
     if budget_stop.get("decision") == "continue":
         return budget_stop
-
-    loop_stop: dict[str, object] = loop_hook.evaluate_stop(
-        payload, state_dir=loop_hook.DEFAULT_STATE_DIR
-    )
-    if loop_stop.get("decision") == "continue":
-        return loop_stop
 
     return {"decision": "allow"}
 
