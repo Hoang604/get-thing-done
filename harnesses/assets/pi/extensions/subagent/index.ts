@@ -15,7 +15,6 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
-	getAgentDir,
 	type JsonAgentSessionEvent,
 	RpcClient,
 	truncateHead,
@@ -52,6 +51,7 @@ interface ManagedSubagent {
 	result: SingleResult;
 	tmpPromptDir: string | null;
 	tmpPromptPath: string | null;
+	abortController: AbortController | null;
 }
 
 const SubagentParams = Type.Object({
@@ -242,14 +242,13 @@ function withSubagentId(id: string, text: string): string {
 	return `${text}\n\nSubagent ID: ${id}`;
 }
 
-async function runSingleAgent(
+async function createManagedAgent(
 	agent: AgentConfig,
 	task: string,
 	cwd: string,
 	dispatchDefaults: { model?: string; thinkingLevel?: ThinkingLevel },
 	approveProject: boolean,
-	registry: Map<string, ManagedSubagent>,
-): Promise<SingleResult> {
+): Promise<ManagedSubagent> {
 	const id = randomUUID();
 	const result: SingleResult = {
 		id,
@@ -275,8 +274,8 @@ async function runSingleAgent(
 		result,
 		tmpPromptDir: null,
 		tmpPromptPath: null,
+		abortController: null,
 	};
-	registry.set(id, managed);
 
 	try {
 		if (agent.systemPrompt.trim()) {
@@ -290,17 +289,12 @@ async function runSingleAgent(
 		const client = new RpcClient({ cliPath, cwd, args });
 		managed.client = client;
 		await client.start();
-		await promptManaged(managed, `Task: ${task}`, undefined);
-		if (result.stopReason === "aborted") result.status = "aborted";
-		else if (result.stopReason === "error") result.status = "failed";
-		else result.status = "completed";
-		managed.status = "idle";
-		return result;
+		return managed;
 	} catch (error) {
 		result.errorMessage = error instanceof Error ? error.message : String(error);
 		result.status = "failed";
 		await stopManaged(managed, "failed");
-		return result;
+		throw error;
 	}
 }
 
@@ -308,6 +302,51 @@ export default function (pi: ExtensionAPI) {
 	const managedById = new Map<string, ManagedSubagent>();
 	const emitSettled = (id: string) => {
 		pi.events.emit("gtd:subagent-settled", { id });
+	};
+
+	const notifyParent = (managed: ManagedSubagent, startIndex: number): void => {
+		const output = getFinalOutput(managed.result.messages.slice(startIndex));
+		const isError = managed.result.status !== "completed";
+		const body = isError
+			? `Agent ${managed.result.stopReason || managed.result.status}: ${managed.result.errorMessage || output || "(no output)"}`
+			: output || "(no output)";
+		pi.sendMessage(
+			{
+				customType: "subagent-result",
+				content: truncateModelOutput(withSubagentId(managed.id, body)),
+				display: true,
+				details: { subagent_id: managed.id, agent: managed.agent, status: managed.result.status, isError },
+			},
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+	};
+
+	const runPromptInBackground = (managed: ManagedSubagent, message: string, startIndex: number): void => {
+		const controller = new AbortController();
+		managed.abortController = controller;
+		void (async () => {
+			try {
+				await promptManaged(managed, message, controller.signal);
+				if (managed.status === "killed") return;
+				if (managed.result.stopReason === "aborted") managed.result.status = "aborted";
+				else if (managed.result.stopReason === "error") managed.result.status = "failed";
+				else managed.result.status = "completed";
+				managed.status = "idle";
+				managed.abortController = null;
+				emitSettled(managed.id);
+				notifyParent(managed, startIndex);
+			} catch (error) {
+				if (managed.status === "killed") return;
+				const text = error instanceof Error ? error.message : String(error);
+				const aborted = controller.signal.aborted || /aborted/i.test(text);
+				managed.result.errorMessage = text;
+				managed.result.status = aborted ? "aborted" : "failed";
+				managed.abortController = null;
+				await stopManaged(managed, aborted ? "killed" : "failed");
+				emitSettled(managed.id);
+				notifyParent(managed, startIndex);
+			}
+		})();
 	};
 
 	pi.on("tool_result", (event) => {
@@ -327,7 +366,10 @@ export default function (pi: ExtensionAPI) {
 		await Promise.all(
 			managed.map(async (item) => {
 				if (item.client) {
+					item.status = "killed";
 					item.result.status = "aborted";
+					item.abortController?.abort();
+					item.abortController = null;
 					await stopManaged(item, "killed");
 				}
 			}),
@@ -337,7 +379,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Delegate a task to a subagent from ${path.join(getAgentDir(), "agents")}. The subagent keeps its RPC session alive after replying so send_message can send follow-ups.`,
+		description: `Start a subagent task. Returns a subagent ID immediately; the result arrives later as a message. Use send_message for follow-ups and manage_subagents to list or kill.`,
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -362,36 +404,27 @@ export default function (pi: ExtensionAPI) {
 					details: { isError: true } as SubagentDetails,
 				};
 			}
-			const result = await runSingleAgent(
-				agent,
-				params.task,
-				ctx.cwd,
-				dispatchDefaults,
-				ctx.isProjectTrusted(),
-				managedById,
-			);
-			emitSettled(result.id);
-			const isError = result.status !== "completed";
-			if (isError) {
-				const evidence = result.errorMessage || getFinalOutput(result.messages) || "(no output)";
+			let managed: ManagedSubagent;
+			try {
+				managed = await createManagedAgent(
+					agent,
+					params.task,
+					ctx.cwd,
+					dispatchDefaults,
+					ctx.isProjectTrusted(),
+				);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
 				return {
-					content: [
-						{
-							type: "text",
-							text: truncateModelOutput(withSubagentId(result.id, `Agent ${result.stopReason || result.status}: ${evidence}`)),
-						},
-					],
-					details: { result, isError: true } as SubagentDetails,
+					content: [{ type: "text", text: `Agent failed: ${message}` }],
+					details: { isError: true } as SubagentDetails,
 				};
 			}
+			managedById.set(managed.id, managed);
+			runPromptInBackground(managed, `Task: ${params.task}`, 0);
 			return {
-				content: [
-					{
-						type: "text",
-						text: truncateModelOutput(withSubagentId(result.id, getFinalOutput(result.messages) || "(no output)")),
-					},
-				],
-				details: { result, isError: false } as SubagentDetails,
+				content: [{ type: "text", text: `Subagent running.\n\nSubagent ID: ${managed.id}` }],
+				details: { result: managed.result, isError: false } as SubagentDetails,
 			};
 		},
 
@@ -414,11 +447,11 @@ export default function (pi: ExtensionAPI) {
 		name: "send_message",
 		label: "Send Message",
 		description:
-			"Send a follow-up message to an existing subagent ID returned by the subagent tool. Idle subagents resume with their existing context and return a reply; running subagents receive the message as a steering directive.",
+			"Send a follow-up message to a subagent by ID. Running subagents receive it as steering; idle subagents resume and report back later as a message.",
 		parameters: SendMessageParams,
 		executionMode: "sequential",
 
-		async execute(_toolCallId, params, signal, onUpdate, _ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
 			const managed = managedById.get(params.subagent_id);
 			if (!managed) {
 				return {
@@ -454,37 +487,11 @@ export default function (pi: ExtensionAPI) {
 			managed.result.status = "running";
 			managed.result.errorMessage = undefined;
 			managed.result.stopReason = undefined;
-			const emit = () => {
-				onUpdate?.({
-					content: [{ type: "text", text: getFinalOutput(managed.result.messages) || "(running...)" }],
-					details: { isError: false, subagent_id: managed.id, status: "running" },
-				});
+			runPromptInBackground(managed, params.message, startIndex);
+			return {
+				content: [{ type: "text", text: `Message sent to subagent ${managed.id}.` }],
+				details: { isError: false, subagent_id: managed.id, status: managed.status },
 			};
-
-			try {
-				await promptManaged(managed, params.message, signal, emit);
-				if (managed.result.stopReason === "aborted") managed.result.status = "aborted";
-				else if (managed.result.stopReason === "error") managed.result.status = "failed";
-				else managed.result.status = "completed";
-				managed.status = "idle";
-				emitSettled(managed.id);
-				const output = getFinalOutput(managed.result.messages.slice(startIndex)) || "(no output)";
-				return {
-					content: [{ type: "text", text: truncateModelOutput(output) }],
-					details: { isError: managed.result.status === "failed", subagent_id: managed.id, status: managed.status },
-				};
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				const aborted = signal?.aborted === true || /aborted/i.test(message);
-				managed.result.errorMessage = message;
-				managed.result.status = aborted ? "aborted" : "failed";
-				await stopManaged(managed, aborted ? "killed" : "failed");
-				emitSettled(managed.id);
-				return {
-					content: [{ type: "text", text: `Agent ${managed.result.status}: ${message}` }],
-					details: { isError: true, subagent_id: managed.id, status: managed.status },
-				};
-			}
 		},
 
 		renderCall(args, theme, _context) {
@@ -555,8 +562,11 @@ export default function (pi: ExtensionAPI) {
 					details: { isError: false, action: "kill", subagent_id: managed.id },
 				};
 			}
+			managed.status = "killed";
 			managed.result.status = "aborted";
 			managed.result.errorMessage ||= "Subagent was killed";
+			managed.abortController?.abort();
+			managed.abortController = null;
 			await stopManaged(managed, "killed");
 			emitSettled(managed.id);
 			return {
