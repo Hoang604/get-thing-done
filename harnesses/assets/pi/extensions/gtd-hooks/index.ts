@@ -4,6 +4,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens, getAgentDir, loadSkills } from "@earendil-works/pi-coding-agent";
 import { DecisionHarvester } from "./decision.ts";
+import { evaluateReadToolCall, evaluateWriteToolCall, forgetReadGuardFile, recordReadToolResult, resetReadGuard } from "./read-guard.ts";
 import { evaluateShellCommandGuard, isReadOnlyShellCommand } from "./shell.ts";
 
 const WARN_RATIO = 0.95;
@@ -421,6 +422,7 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 	const harvester = new DecisionHarvester();
 
 	pi.on("session_start", (_event, ctx) => {
+		resetReadGuard();
 		harvester.onSessionStart(ctx.cwd);
 	});
 
@@ -435,6 +437,7 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 		state.lastTokens = 0;
 		state.lastPrematureSummary = false;
 		state.pendingPostCompactCritical = true;
+		resetReadGuard();
 		harvester.onCompaction(ctx.cwd);
 	});
 
@@ -507,7 +510,15 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 			typeof event.input === "object" && event.input !== null ? (event.input as Record<string, unknown>) : {};
 		if (event.toolName === "bash") {
 			const command = typeof input.command === "string" ? input.command : "";
-			const blocked = evaluateShellCommandGuard(command);
+			const blocked = evaluateShellCommandGuard(command, ctx.cwd);
+			if (blocked !== null) return { block: true, reason: blocked.reason };
+		}
+		if (event.toolName === "read") {
+			const blocked = evaluateReadToolCall(input, ctx.cwd);
+			if (blocked !== null) return { block: true, reason: blocked.reason };
+		}
+		if (event.toolName === "write") {
+			const blocked = evaluateWriteToolCall(input, ctx.cwd);
 			if (blocked !== null) return { block: true, reason: blocked.reason };
 		}
 		applyPlanToolCall(state, event.toolName, input, ctx.cwd);
@@ -541,6 +552,13 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 	pi.on("tool_result", (event, ctx) => {
 		const input =
 			typeof event.input === "object" && event.input !== null ? (event.input as Record<string, unknown>) : {};
+		if (event.toolName === "read") {
+			const hasImage = event.content.some((part) => part.type === "image");
+			recordReadToolResult(input, ctx.cwd, { isError: event.isError, hasImage, details: event.details });
+		}
+		if (event.toolName === "edit" || event.toolName === "write") {
+			forgetReadGuardFile(input, ctx.cwd);
+		}
 		harvester.onToolResult(ctx.cwd, event.toolName, input, event.isError);
 	});
 

@@ -1,7 +1,17 @@
+import { statSync } from "node:fs";
+import { homedir } from "node:os";
+import { resolve, sep } from "node:path";
+
 interface ShellSegment {
 	tokens: string[];
 	pipelineIndex: number;
 	hasStdoutRedirect: boolean;
+}
+
+interface GuardSuggestion {
+	kind: "read" | "edit";
+	files: string[];
+	lineRange: [number, number] | null;
 }
 
 const STDOUT_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "1>", "1>>", "1>|"]);
@@ -486,25 +496,53 @@ function formatEditSuggestion(files: string[]): string {
 	return files.map((file) => `edit(path="${file}", edits=[...]) instead of sed -i`).join("; ");
 }
 
-function sedSuggestion(tokens: string[]): string | null {
+function formatSuggestion(suggestion: GuardSuggestion): string {
+	return suggestion.kind === "edit"
+		? formatEditSuggestion(suggestion.files)
+		: formatReadSuggestion(suggestion.files, suggestion.lineRange);
+}
+
+function isInsideTmp(file: string, cwd: string): boolean {
+	const target = resolve(cwd, file);
+	return target === "/tmp" || target.startsWith(`/tmp${sep}`);
+}
+
+function nextShellCwd(current: string, args: string[]): string {
+	if (args.length === 0) return homedir();
+	const target = args[0];
+	if (target === "-") return sep;
+	let candidate: string;
+	if (target === "~") candidate = homedir();
+	else if (target.startsWith("~/")) candidate = resolve(homedir(), target.slice(2));
+	else if (target.startsWith("-") || target.startsWith("~")) return sep;
+	else candidate = resolve(current, target);
+	try {
+		if (statSync(candidate).isDirectory()) return candidate;
+	} catch {
+		// Non-existent cd target leaves the shell cwd unchanged.
+	}
+	return current;
+}
+
+function sedSuggestion(tokens: string[]): GuardSuggestion | null {
 	if (tokens[0] !== "sed") return null;
 	const parsed = parseSed(tokens.slice(1));
-	if (parsed.isInPlace) return formatEditSuggestion(parsed.files);
+	if (parsed.isInPlace) return { kind: "edit", files: parsed.files, lineRange: null };
 	if (parsed.files.length > 0 && parsed.lineRange === null) {
-		return formatReadSuggestion(parsed.files, null);
+		return { kind: "read", files: parsed.files, lineRange: null };
 	}
 	return null;
 }
 
-function pipelineSuggestions(stages: ShellSegment[]): string[] {
-	const suggestions: string[] = [];
+function pipelineSuggestions(stages: ShellSegment[]): GuardSuggestion[] {
+	const suggestions: GuardSuggestion[] = [];
 	if (stages.length === 1) {
 		const seg = stages[0];
 		if (seg.tokens.length === 0) return suggestions;
 		const exe = seg.tokens[0];
 		if (exe === "cat" && !seg.hasStdoutRedirect) {
 			const files = extractCatFiles(seg.tokens.slice(1));
-			if (files !== null) suggestions.push(formatReadSuggestion(files, null));
+			if (files !== null) suggestions.push({ kind: "read", files, lineRange: null });
 			return suggestions;
 		}
 		if (exe === "sed") {
@@ -527,13 +565,17 @@ function pipelineSuggestions(stages: ShellSegment[]): string[] {
 		if (catFiles !== null && catFiles.length === 1) {
 			const parsedSed = parseSed(stages[1].tokens.slice(1));
 			if (parsedSed.isInPlace) {
-				suggestions.push(formatEditSuggestion(parsedSed.files.length > 0 ? parsedSed.files : catFiles));
+				suggestions.push({
+					kind: "edit",
+					files: parsedSed.files.length > 0 ? parsedSed.files : catFiles,
+					lineRange: null,
+				});
 			} else if (parsedSed.lineRange !== null) {
 				return suggestions;
 			} else if (parsedSed.files.length === 0) {
-				suggestions.push(formatReadSuggestion(catFiles, null));
+				suggestions.push({ kind: "read", files: catFiles, lineRange: null });
 			} else {
-				suggestions.push(formatReadSuggestion(parsedSed.files, null));
+				suggestions.push({ kind: "read", files: parsedSed.files, lineRange: null });
 			}
 			return suggestions;
 		}
@@ -546,7 +588,7 @@ function pipelineSuggestions(stages: ShellSegment[]): string[] {
 	return suggestions;
 }
 
-export function evaluateShellCommandGuard(commandLine: string): { block: true; reason: string } | null {
+export function evaluateShellCommandGuard(commandLine: string, cwd: string): { block: true; reason: string } | null {
 	const segments = parseShellSegments(commandLine);
 	if (!segments || segments.length === 0) return null;
 	const pipelines = new Map<number, ShellSegment[]>();
@@ -556,8 +598,21 @@ export function evaluateShellCommandGuard(commandLine: string): { block: true; r
 		pipelines.set(segment.pipelineIndex, list);
 	}
 	const suggestions: string[] = [];
+	let currentCwd = cwd;
 	for (const index of Array.from(pipelines.keys()).sort((a, b) => a - b)) {
-		suggestions.push(...pipelineSuggestions(pipelines.get(index) ?? []));
+		const stages = pipelines.get(index) ?? [];
+		if (stages.length === 1 && stages[0].tokens[0] === "cd") {
+			currentCwd = nextShellCwd(currentCwd, stages[0].tokens.slice(1));
+		}
+		for (const suggestion of pipelineSuggestions(stages)) {
+			if (suggestion.files.length === 0) {
+				suggestions.push(formatSuggestion(suggestion));
+				continue;
+			}
+			const guardedFiles = suggestion.files.filter((file) => !isInsideTmp(file, currentCwd));
+			if (guardedFiles.length === 0) continue;
+			suggestions.push(formatSuggestion({ ...suggestion, files: guardedFiles }));
+		}
 	}
 	if (suggestions.length === 0) return null;
 	return {
