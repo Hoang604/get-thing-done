@@ -754,7 +754,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
-		description: `Start a subagent task. Returns a subagent ID immediately; the result arrives later as a message. Use send_message for follow-ups and manage_subagents to list, resume, change model, or kill.`,
+		description: `Start a subagent task. Returns a subagent ID immediately; the result arrives later as a message. After starting it, do not sleep, poll, schedule timers, or inspect subagent progress; end your turn and wait for the result message (unless doing unrelated independent work). Use send_message for follow-ups and manage_subagents to list, resume, change model, or kill.`,
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
