@@ -1,0 +1,14 @@
+# Database Queries
+
+Goal: every query returns exactly the rows the contract means under concurrent writers and any data the schema admits, and the number of queries one operation issues stays constant as the rows involved grow.
+
+- **Related rows load as sets.** **When** code iterates rows and needs rows related to each, collect the keys first and load every related row in one query—a join, a key-set predicate chunked to the driver's parameter limit, or the ORM's eager-loading construct—then group in memory by key. ORM relation access, serializers, and templates issue a lazy load per row: treat every relation read inside a loop as a query unless the query that produced the rows declares eager loading for it.
+- **Work runs where the data lives.** Every reduction of the row set the database can express executes in the query; code loads rows only to act on each one. An existence check asks for at most one row instead of counting or loading the set.
+- **Selected columns are read columns.** **When** rows carry wide columns or large values the consumer never reads, select only the consumed columns.
+- **Growing tables are filtered through an index.** For each query on a table whose row count grows, confirm from the schema or migration at `file:line` that an index covers its filter and ordering columns; when none does, adding one is a schema change routed under `Scope & Blocker Rules` in `SKILL.md`.
+- **Writes are set-based.** Multiple inserts, updates, or deletes produced by one operation go out as bulk statements or one conditional statement over the set, chunked so each chunk stays within driver limits and lock duration.
+- **Transactions hold only database work.** Remote calls, file I/O, and user waits happen before or after the transaction; read-modify-write sequences use the atomic form (conditional update, upsert, row lock) that the plan's invariants require.
+- **Unbounded result sets page or stream.** Deep paging uses keyset pagination on an indexed ordering, since offset paging scans every skipped row; processing every row uses a server-side cursor or chunked keyset iteration.
+- **Integrity lives in constraints.** Uniqueness, referential integrity, and value ranges the contract requires are enforced by database constraints, and code handles the constraint violation as the declared outcome; a check-then-insert in code admits duplicates under concurrent writers.
+- **Predicates match the schema's value space.** Every predicate follows the column's own comparison rules for each value the column admits and binds values as parameters; a nullable column compared without explicit `NULL` handling silently drops its `NULL` rows.
+- **Query count is verified.** **When** the workspace exposes query logging or counting, run the changed path with two input sizes and confirm the query count is identical.
