@@ -111,6 +111,7 @@ function countLines(text: string): number {
 
 function loadSnapshot(rawPath: string, cwd: string): ResolvedSnapshot | null {
 	const target = resolveReadPath(rawPath, cwd);
+	if (target === "/tmp" || target.startsWith("/tmp/")) return null;
 	let stat;
 	try {
 		stat = statSync(target, { bigint: true });
