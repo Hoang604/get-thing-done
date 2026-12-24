@@ -234,7 +234,7 @@ Compile or finalize the initial plan in `{{paths.artifact_dir}}/<task>-implement
 > After completing initial Build (and after remediation when `execute`'s `Post-Remediation Gate` requires Round `<N>`), spawn a {{subagent.self_type}} subagent via {{subagent.invoke_tool}} (resolve `<skill-dir>/references/boundary-auditor.md` dynamically without reading it into Main Agent context):
 > - {{subagent.spawn_self_param_line}}
 > - **Role**: `Boundary Auditor`
-> - **Prompt**: `Audit boundary implementation plan at <plan-link> with implementation ledger at <ledger-link>. Read and follow <resolved-path-to-boundary-auditor.md>. Execute your passive code inspection protocol and deliver audit_methodology_round_<N>.md, audit_pass_round_<N>.md (and audit_fail_round_<N>.md only when findings exist).`
+> - **Prompt**: `Audit boundary implementation plan at <plan-link> with implementation ledger at <ledger-link>. Read and follow <resolved-path-to-boundary-auditor.md>. Execute your passive code inspection protocol and deliver <task>-audit_methodology_round_<N>.md, <task>-audit_pass_round_<N>.md (and <task>-audit_fail_round_<N>.md only when findings exist).`
 >
 > *Invocation Contract:* Dispatch with this exact prompt structure. Do NOT append custom conversational steering.
 {{/if}}
