@@ -44,7 +44,10 @@ PHASE_MARKER_RE: re.Pattern[str] = re.compile(
     r"\b(boundary-plan|execute)\b", re.IGNORECASE
 )
 PLAN_ARTIFACT_NAME_RE: re.Pattern[str] = re.compile(
-    r"^implementation_plan(?:_round_\d+)?\.md$"
+    r"^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-plan(?:-round-\d+)?\.md$"
+)
+LEDGER_ARTIFACT_NAME_RE: re.Pattern[str] = re.compile(
+    r"^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-ledger\.md$"
 )
 SUBAGENT_MESSAGE_RE: re.Pattern[str] = re.compile(
     r"^\[Message\]\s+timestamp=\S+\s+sender=\S+\s+priority=\S+\s+content=(.*?)(?:\r?\n</SYSTEM_MESSAGE>\s*\Z|\Z)",
@@ -198,7 +201,7 @@ def _is_plan_artifact_path(path: str) -> bool:
 def _is_ignored_non_plan_path(path: str) -> bool:
     normalized: str = path.replace("\\", "/")
     basename: str = normalized.rsplit("/", 1)[-1]
-    return basename == "implementation_ledger.md" or "/scratch/" in normalized
+    return bool(LEDGER_ARTIFACT_NAME_RE.fullmatch(basename)) or "/scratch/" in normalized
 
 
 def _has_open_plan_markers(text: str) -> bool:

@@ -899,9 +899,10 @@ class TestContextBudgetHooks(unittest.TestCase):
     def test_detect_guard_mode_tracks_internal_plan_remediation_transitions(self) -> None:
         flow_transcript: Path = self.temp_dir / "remediation_flow" / "transcript.jsonl"
         flow_transcript.parent.mkdir(parents=True, exist_ok=True)
-        round_plan: Path = self.temp_dir / "brain" / "implementation_plan_round_1.md"
+        plan_file: Path = self.temp_dir / "brain" / "remediation-flow-implementation-plan.md"
+        round_plan: Path = self.temp_dir / "brain" / "remediation-flow-implementation-plan-round-1.md"
         round_plan.parent.mkdir(parents=True, exist_ok=True)
-        ledger_file: Path = self.temp_dir / "brain" / "implementation_ledger.md"
+        ledger_file: Path = self.temp_dir / "brain" / "remediation-flow-implementation-ledger.md"
         code_file: Path = self.temp_dir / "src" / "app.py"
 
         with open(flow_transcript, "w", encoding="utf-8") as f:
@@ -912,7 +913,7 @@ class TestContextBudgetHooks(unittest.TestCase):
                         "type": "PLANNER_RESPONSE",
                         "source": "MODEL",
                         "tool_calls": [
-                            {"name": "read_file", "args": {"Path": str(self.temp_dir / "brain" / "implementation_plan.md")}},
+                            {"name": "read_file", "args": {"Path": str(self.temp_dir / "brain" / "remediation-flow-implementation-plan.md")}},
                             {"name": "read_file", "args": {"Path": "/opt/skills/bug-classification/SKILL.md"}},
                         ],
                     }
@@ -931,6 +932,30 @@ class TestContextBudgetHooks(unittest.TestCase):
                         "tool_calls": [
                             {"name": "read_file", "args": {"Path": "/home/u/.gemini/config/skills/boundary-plan/SKILL.md"}},
                             {"name": "edit_file", "args": {"Path": str(ledger_file), "Target": "a", "Replacement": "b"}},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "boundary-plan")
+
+        base_draft_text: str = "## Milestone 1\n- [OPEN: inspect base plan]\n\n## Open Investigations\n- base\n"
+        plan_file.write_text(base_draft_text, encoding="utf-8")
+        with open(flow_transcript, "a", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "source": "MODEL",
+                        "tool_calls": [
+                            {
+                                "name": "write_file",
+                                "args": {
+                                    "Path": str(plan_file),
+                                    "Content": base_draft_text,
+                                    "ArtifactMetadata": {"UserFacing": True, "RequestFeedback": False},
+                                },
+                            }
                         ],
                     }
                 )
@@ -963,7 +988,7 @@ class TestContextBudgetHooks(unittest.TestCase):
             )
         self.assertEqual(resolve_guard_spec(str(flow_transcript)).mode, "boundary-plan")
 
-        # Finalizing implementation_plan_round_1.md with RequestFeedback=False and zero open markers exits to default
+        # Finalizing remediation-flow-implementation-plan-round-1.md with RequestFeedback=False and zero open markers exits to default
         final_text: str = "## Milestone 1\n- Done\n"
         round_plan.write_text(final_text, encoding="utf-8")
         with open(flow_transcript, "a", encoding="utf-8") as f:
@@ -1486,7 +1511,7 @@ class TestContextBudgetHooks(unittest.TestCase):
             "1. Plan (boundary-plan): Read boundary-plan/SKILL.md.\n"
             "2. Execute (execute): Read execute/SKILL.md and implement."
         )
-        plan_file: Path = self.temp_dir / "subagent_brain" / "implementation_plan.md"
+        plan_file: Path = self.temp_dir / "subagent_brain" / "plan-demo-implementation-plan.md"
         plan_file.parent.mkdir(parents=True, exist_ok=True)
 
         with open(subagent_full, "w", encoding="utf-8") as f:
@@ -1560,7 +1585,7 @@ class TestContextBudgetHooks(unittest.TestCase):
             build_warning_message(462_100, 480_000, guard_spec=BOUNDARY_PLAN_GUARD_SPEC),
         )
 
-        # Finalizing implementation_plan.md resets subagent guard mode back to default
+        # Finalizing plan-demo-implementation-plan.md resets subagent guard mode back to default
         final_plan: str = "# Plan\n\n## Milestone 1\n- Done\n"
         plan_file.write_text(final_plan, encoding="utf-8")
         with open(subagent_full, "a", encoding="utf-8") as f:
@@ -1618,7 +1643,7 @@ class TestContextBudgetHooks(unittest.TestCase):
         # 3. Compact transcript fallback with JSON-quoted args.Path enters boundary-plan and exits on finalized write
         compact_only: Path = self.temp_dir / "compact_only" / "transcript.jsonl"
         compact_only.parent.mkdir(parents=True, exist_ok=True)
-        compact_plan: Path = self.temp_dir / "compact_brain" / "implementation_plan.md"
+        compact_plan: Path = self.temp_dir / "compact_brain" / "compact-plan-implementation-plan.md"
         with open(compact_only, "w", encoding="utf-8") as f:
             f.write(
                 json.dumps(

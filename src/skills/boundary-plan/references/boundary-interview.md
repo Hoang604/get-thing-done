@@ -1,6 +1,6 @@
 # Boundary Interview Resolution
 
-Use the temporary `## Open Investigations` section of the draft `{{paths.artifact_dir}}/implementation_plan.md` ({{#if cap.artifacts_ui}}with {{artifact.metadata_name}} setting {{artifact.flag_user_facing_draft}}, {{/if}}creating it with {{tool.write_file}} or updating it with {{tool.edit_file}}) as the **active working record** for all unsettled items, relied-on `Assumption`s, `hold`/`ask now` rulings, candidate analyses, and `locked decisions`—keeping raw intermediate rulings out of chat.
+Use the temporary `## Open Investigations` section of the draft `{{paths.artifact_dir}}/<task>-implementation-plan.md` (`<task>` = a short kebab-case slug of a few words describing the plan's job) ({{#if cap.artifacts_ui}}with {{artifact.metadata_name}} setting {{artifact.flag_user_facing_draft}}, {{/if}}creating it with {{tool.write_file}} or updating it with {{tool.edit_file}}) as the **active working record** for all unsettled items, relied-on `Assumption`s, `hold`/`ask now` rulings, candidate analyses, and `locked decisions`—keeping raw intermediate rulings out of chat.
 
 {{> question-rounds}}
 

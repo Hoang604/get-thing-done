@@ -708,7 +708,7 @@ class TestReadFileGuard(unittest.TestCase):
     ) -> None:
         fake_home: Path = self.root / "fake_home"
         cli_plan: Path = self._make_lines_file(
-            "fake_home/.gemini/antigravity-cli/brain/conv-a/implementation_plan.md", 20
+            "fake_home/.gemini/antigravity-cli/brain/conv-a/note-sync-implementation-plan.md", 20
         )
         ide_scratch: Path = self._make_lines_file(
             "fake_home/.gemini/antigravity/brain/conv-a/scratch/note.md", 20
@@ -729,7 +729,7 @@ class TestReadFileGuard(unittest.TestCase):
         custom_transcript.parent.mkdir(parents=True, exist_ok=True)
         custom_transcript.write_text("", encoding="utf-8")
         custom_plan: Path = self._make_lines_file(
-            "custom_appdata/brain/conv-custom/implementation_plan.md", 20
+            "custom_appdata/brain/conv-custom/note-sync-implementation-plan.md", 20
         )
         custom_subagent: Path = self._make_lines_file(
             "custom_appdata/brain/subagent-c/report.md", 20

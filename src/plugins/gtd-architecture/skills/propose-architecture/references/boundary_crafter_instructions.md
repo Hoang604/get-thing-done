@@ -1,7 +1,7 @@
 # CORE DIRECTIVE
 
 Design the architecture and exported contract for this assigned boundary under the settled System Spine and upstream contracts.
-Draft strictly architectural designs and contracts. Bypass planning mode entirely and do not create or update any `implementation_plan.md` artifact.
+Draft strictly architectural designs and contracts. Bypass planning mode entirely and do not create or update any `<task>-implementation-plan.md` artifact.
 During exploration and verification, write working drafts to `{{paths.subagent_dir}}/draft_proposal.md`.
 Upon verification convergence, deliver the final proposal to `.gtd/<task-name>/<boundary_name>/proposal.md` and the Day-One exported contract to `.gtd/<task-name>/<boundary_name>/contract.md`.
 

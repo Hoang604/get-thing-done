@@ -57,7 +57,7 @@ Tracks: `last_tokens`, `last_turn`, `last_compaction_turn`, `compaction_count`, 
    - Marks `post_resumed_at_planner_turn = last_turn` (or `stop_resumed_at_planner_turn`) and forces continuation.
 4. **Mode-Specific Checkpoint Routing (`resolve_guard_spec`):**
    - **Subagent mode:** If opening prompt references `.../references/<name>.md` (under canonical skill roots, `<= 256 KB`) containing `- **Pre-Compaction Checkpoint (<heading>):** <body>`, inject that exact checkpoint body.
-   - **`boundary-plan` mode:** Active after `boundary-plan` activation or editing an unfinalized `implementation_plan*.md` (containing `## Open Investigations` or `[OPEN:`); exits to `default` upon finalizing the plan, switching to `execute`, editing non-plan workspace files, or spawning `boundary-auditor`.
+   - **`boundary-plan` mode:** Active after `boundary-plan` activation or editing an unfinalized `<task>-implementation-plan*.md` (containing `## Open Investigations` or `[OPEN:`); exits to `default` upon finalizing the plan, switching to `execute`, editing non-plan workspace files, or spawning `boundary-auditor`.
    - **`default` mode:** Generic "persist every settled change to disk before compaction" prompt.
 
 ---

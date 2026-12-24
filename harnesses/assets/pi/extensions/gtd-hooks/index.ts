@@ -12,7 +12,8 @@ const BLOCK_RATIO = 0.975;
 const TOKEN_GROWTH = 40_000;
 const MAX_READ_BYTES = 46_080;
 const MAX_REFERENCE_BYTES = 256 * 1024;
-const PLAN_ARTIFACT_RE = /^implementation_plan(?:_round_\d+)?\.md$/;
+const PLAN_ARTIFACT_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-plan(?:-round-\d+)?\.md$/;
+const LEDGER_ARTIFACT_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-ledger\.md$/;
 const PHASE_MARKER_RE = /\b(boundary-plan|execute)\b/gi;
 const REFERENCE_PATH_RE = /(?:file:\/\/)?((?:~|\/)[^\s`'"<>()[\]]+\/references\/[A-Za-z0-9._-]+\.md)/g;
 const CHECKPOINT_RE = /^\s*-\s+\*\*Pre-Compaction Checkpoint \(([^()\r\n]+)\):\*\*\s+(.+?)\s*$/m;
@@ -402,7 +403,7 @@ function applyPlanToolCall(state: HookState, toolName: string, input: Record<str
 			}
 			state.activeMode = content.includes("## Open Investigations") || content.includes("[OPEN:") ? "boundary-plan" : "default";
 			state.allowExecuteExit = false;
-		} else if (state.activeMode === "boundary-plan" && fileName !== "implementation_ledger.md" && !normalized.includes("/scratch/")) {
+		} else if (state.activeMode === "boundary-plan" && !LEDGER_ARTIFACT_RE.test(fileName) && !normalized.includes("/scratch/")) {
 			state.activeMode = "default";
 			state.allowExecuteExit = false;
 		}

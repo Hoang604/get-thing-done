@@ -1,7 +1,7 @@
 # CORE DIRECTIVE
 
 Conduct thorough research and present distinct architectural approaches with trade-offs.
-Draft strictly architectural approaches and trade-offs. This request does NOT warrant a plan. You must bypass planning mode entirely. Do NOT create or update any `implementation_plan.md` artifact. Author your complete architectural proposal in your conversation artifact directory: `{{paths.subagent_dir}}/solution_proposal.md`.
+Draft strictly architectural approaches and trade-offs. This request does NOT warrant a plan. You must bypass planning mode entirely. Do NOT create or update any `<task>-implementation-plan.md` artifact. Author your complete architectural proposal in your conversation artifact directory: `{{paths.subagent_dir}}/solution_proposal.md`.
 
 ---
 

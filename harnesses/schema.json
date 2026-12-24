@@ -116,7 +116,7 @@
       "kind": "token",
       "required_capability": null,
       "description": "Plain directory path expression (without backticks) where persistent plan artifacts are stored for the active session.",
-      "usage_example": "Compile the initial plan in `{{paths.artifact_dir}}/implementation_plan.md`.",
+      "usage_example": "Compile the initial plan in `{{paths.artifact_dir}}/<task>-implementation-plan.md`.",
       "reference": "<Artifact Directory>"
     },
     "paths.scratch_dir": {
