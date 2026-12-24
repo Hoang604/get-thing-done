@@ -352,7 +352,7 @@ function extractCatFiles(args: string[]): string[] | null {
 	return files;
 }
 
-function parseSed(args: string[]): { isInPlace: boolean; files: string[]; lineRange: [number, number] | null } {
+function parseSed(args: string[]): { isInPlace: boolean; files: string[]; isSafeRead: boolean } {
 	let isInPlace = false;
 	let hasN = false;
 	let hasScriptOpt = false;
@@ -452,32 +452,48 @@ function parseSed(args: string[]): { isInPlace: boolean; files: string[]; lineRa
 		rawFiles = [];
 	}
 	const files = rawFiles.filter((file) => file !== "-");
-	let lineRange: [number, number] | null = null;
-	if (exprs.length === 1) {
-		const expr = exprs[0];
-		if (hasN) {
-			const match = expr.match(SED_PRINT_RE);
-			if (match) {
-				const start = Number.parseInt(match[1], 10);
-				const end = match[2] !== undefined ? Number.parseInt(match[2], 10) : start;
-				if (start >= 1 && end >= start) lineRange = [start, end];
+	const commands = exprs
+		.flatMap((expr) => expr.split(/[;\n]/))
+		.map((command) => command.trim())
+		.filter((command) => command.length > 0);
+	let hasPrint = false;
+	let isSafeRead = commands.length > 0;
+	for (const command of commands) {
+		const print = command.match(SED_PRINT_RE);
+		if (print) {
+			const start = Number.parseInt(print[1], 10);
+			const end = print[2] !== undefined ? Number.parseInt(print[2], 10) : start;
+			if (!hasN || start < 1 || end < start) {
+				isSafeRead = false;
+				break;
 			}
-		} else {
-			const quit = expr.match(SED_QUIT_RE);
-			if (quit) {
-				const end = Number.parseInt(quit[1], 10);
-				if (end >= 1) lineRange = [1, end];
-			} else {
-				const keep = expr.match(SED_KEEP_RANGE_RE);
-				if (keep) {
-					const start = Number.parseInt(keep[1], 10);
-					const end = keep[2] !== undefined ? Number.parseInt(keep[2], 10) : start;
-					if (start >= 1 && end >= start) lineRange = [start, end];
-				}
-			}
+			hasPrint = true;
+			continue;
 		}
+		const quit = command.match(SED_QUIT_RE);
+		if (quit) {
+			const end = Number.parseInt(quit[1], 10);
+			if (end < 1) {
+				isSafeRead = false;
+				break;
+			}
+			continue;
+		}
+		const keep = command.match(SED_KEEP_RANGE_RE);
+		if (keep) {
+			const start = Number.parseInt(keep[1], 10);
+			const end = keep[2] !== undefined ? Number.parseInt(keep[2], 10) : start;
+			if (hasN || start < 1 || end < start) {
+				isSafeRead = false;
+				break;
+			}
+			continue;
+		}
+		isSafeRead = false;
+		break;
 	}
-	return { isInPlace, files, lineRange };
+	if (hasN && !hasPrint) isSafeRead = false;
+	return { isInPlace, files, isSafeRead };
 }
 
 function formatReadSuggestion(files: string[], lineRange: [number, number] | null): string {
@@ -528,7 +544,7 @@ function sedSuggestion(tokens: string[]): GuardSuggestion | null {
 	if (tokens[0] !== "sed") return null;
 	const parsed = parseSed(tokens.slice(1));
 	if (parsed.isInPlace) return { kind: "edit", files: parsed.files, lineRange: null };
-	if (parsed.files.length > 0 && parsed.lineRange === null) {
+	if (parsed.files.length > 0 && !parsed.isSafeRead) {
 		return { kind: "read", files: parsed.files, lineRange: null };
 	}
 	return null;
@@ -570,7 +586,7 @@ function pipelineSuggestions(stages: ShellSegment[]): GuardSuggestion[] {
 					files: parsedSed.files.length > 0 ? parsedSed.files : catFiles,
 					lineRange: null,
 				});
-			} else if (parsedSed.lineRange !== null) {
+			} else if (parsedSed.isSafeRead) {
 				return suggestions;
 			} else if (parsedSed.files.length === 0) {
 				suggestions.push({ kind: "read", files: catFiles, lineRange: null });
