@@ -84,6 +84,8 @@ interface ManagedSubagent {
 const SubagentParams = Type.Object({
 	agent: Type.String({ description: "Name of the agent to invoke from ~/.pi/agent/agents" }),
 	task: Type.String({ description: "Task to delegate to the subagent" }),
+	// Empty when the subagent should inherit the parent session cwd.
+	cwd: Type.Optional(Type.String({ description: "Working directory for the subagent (defaults to the parent session cwd)" })),
 });
 
 const ReportToParentParams = Type.Object({
@@ -103,6 +105,78 @@ const ManageSubagentsParams = Type.Object({
 	provider: Type.Optional(Type.String({ description: "Model provider (required for set_model)" })),
 	model_id: Type.Optional(Type.String({ description: "Model ID (required for set_model)" })),
 });
+
+function resolveSubagentCwd(requestedCwd: string | undefined, parentCwd: string): string {
+	const requested = requestedCwd?.trim();
+	if (!requested) return parentCwd;
+	const resolved = path.resolve(parentCwd, requested);
+	let stat: fs.Stats;
+	try {
+		stat = fs.statSync(resolved);
+	} catch {
+		throw new Error(`Subagent cwd does not exist: ${resolved}`);
+	}
+	if (!stat.isDirectory()) throw new Error(`Subagent cwd is not a directory: ${resolved}`);
+	return resolved;
+}
+
+interface SessionStats {
+	calls: number;
+	costUsd: number;
+	ctxTokens: number;
+	lastActivity: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readSessionStats(sessionFile: string): SessionStats | null {
+	let raw: string;
+	try {
+		raw = fs.readFileSync(sessionFile, "utf-8");
+	} catch {
+		return null;
+	}
+	let calls = 0;
+	let costUsd = 0;
+	let ctxTokens = 0;
+	let lastActivity = "";
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		let entry: unknown;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isRecord(entry)) continue;
+		if (typeof entry.timestamp === "string" && entry.timestamp > lastActivity) {
+			lastActivity = entry.timestamp;
+		}
+		if (entry.type !== "message") continue;
+		const message = entry.message;
+		if (!isRecord(message) || message.role !== "assistant") continue;
+		calls += 1;
+		const usage = message.usage;
+		if (!isRecord(usage)) continue;
+		const cost = usage.cost;
+		if (isRecord(cost) && typeof cost.total === "number" && Number.isFinite(cost.total)) {
+			costUsd += cost.total;
+		}
+		if (typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens > 0) {
+			ctxTokens = usage.totalTokens;
+		}
+	}
+	return { calls, costUsd, ctxTokens, lastActivity };
+}
+
+function formatSessionStats(sessionFile: string): string {
+	const stats = readSessionStats(sessionFile);
+	if (!stats) return "";
+	const last = stats.lastActivity ? ` | last=${stats.lastActivity}` : "";
+	return ` | calls=${stats.calls} | cost=$${stats.costUsd.toFixed(6)} | ctx=${stats.ctxTokens}${last}`;
+}
 
 function getFinalOutput(messages: Message[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -397,10 +471,18 @@ export default function (pi: ExtensionAPI) {
 		pi.events.emit("gtd:subagent-settled", { id });
 	};
 
-	const formatLine = (id: string, status: string, agent: string, model: string, cwd: string, task: string): string => {
+	const formatLine = (
+		id: string,
+		status: string,
+		agent: string,
+		model: string,
+		cwd: string,
+		sessionFile: string,
+		task: string,
+	): string => {
 		const preview = task.replace(/\s+/g, " ");
 		const taskPreview = preview.length > 120 ? `${preview.slice(0, 120)}...` : preview;
-		return `${id} | ${status} | ${agent} | ${model} | cwd=${cwd} | ${taskPreview}`;
+		return `${id} | ${status} | ${agent} | ${model} | cwd=${cwd}${formatSessionStats(sessionFile)} | ${taskPreview}`;
 	};
 
 	const formatManaged = (managed: ManagedSubagent): string =>
@@ -410,6 +492,7 @@ export default function (pi: ExtensionAPI) {
 			managed.agent,
 			managed.model ?? "-",
 			managed.cwd,
+			managed.sessionFile,
 			managed.task,
 		);
 
@@ -434,7 +517,7 @@ export default function (pi: ExtensionAPI) {
 				isOwnerAlive(record.owner) && record.owner.pid !== process.pid && record.status === "running"
 					? "running"
 					: "idle";
-			lines.push(formatLine(record.id, status, record.agent, record.model ?? "-", record.cwd, record.task));
+			lines.push(formatLine(record.id, status, record.agent, record.model ?? "-", record.cwd, record.sessionFile, record.task));
 		}
 		return lines;
 	};
@@ -781,10 +864,11 @@ export default function (pi: ExtensionAPI) {
 			}
 			let managed: ManagedSubagent;
 			try {
+				const cwd = resolveSubagentCwd(params.cwd, ctx.cwd);
 				managed = await createManagedAgent(
 					agent,
 					params.task,
-					ctx.cwd,
+					cwd,
 					dispatchDefaults,
 					ctx.isProjectTrusted(),
 				);
@@ -908,7 +992,7 @@ export default function (pi: ExtensionAPI) {
 		name: "manage_subagents",
 		label: "Manage Subagents",
 		description:
-			"Manage persistent subagents. action='list' shows IDs, status, agent, model, cwd, and task; action='kill' permanently stops and removes one; action='resume' reloads a saved session; action='set_model' changes model using subagent_id, provider, model_id.",
+			"Manage persistent subagents. action='list' shows IDs, status, agent, model, cwd, calls, cost, ctx, last activity, and task; action='kill' permanently stops and removes one; action='resume' reloads a saved session; action='set_model' changes model using subagent_id, provider, model_id.",
 		parameters: ManageSubagentsParams,
 		executionMode: "sequential",
 
