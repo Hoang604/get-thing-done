@@ -9,7 +9,6 @@
 - **Reference Implementations:**
   - Antigravity (full): `.gemini/config/scripts/compact_threshold_tracker.py` (951 lines), `.gemini/config/scripts/context_budget_guard.py` (788 lines), wired via `.gemini/config/scripts/hook_dispatcher.py:46-196,271-297,357-397`
   - Codex (partial 90%/95% PreToolUse guard): `.codex/hooks/critical_instructions_tracker.py:74-166`, `.codex/hooks/critical_instructions.sh:22-48`
-  - OpenCode (telemetry only): `harnesses/assets/opencode/plugins/gtd-hooks.ts:74-96`
 
 ---
 

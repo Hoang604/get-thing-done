@@ -18,7 +18,8 @@
     "timers": false,
     "artifacts_ui": false,
     "compaction_hooks": false,
-    "worktree_guard_hook": false
+    "worktree_guard_hook": false,
+    "system_critical_instructions": false
   },
   "translations": {
     "tool.read_file": "`functions.exec_command`",

@@ -6,7 +6,7 @@
 - **Reference Implementations:**
   - Antigravity: `.gemini/config/scripts/critical_instructions.sh` (`.gemini/config/hooks.json:98-106`)
   - Codex: `.codex/hooks/critical_instructions.sh`, `.codex/hooks/critical_instructions_tracker.py` (`.codex/hooks.json.template`)
-  - OpenCode: `.gemini/config/scripts/critical_instructions_opencode.sh`, `harnesses/assets/opencode/plugins/gtd-hooks.ts`
+  - OpenCode: static `cap.system_critical_instructions` block in `src/rules/global.md` rendered to `~/.config/opencode/AGENTS.md` (no hook)
   - Claude Code: `.gemini/config/scripts/critical_instructions_claude.sh`
 
 ---
@@ -29,15 +29,15 @@ Re-injects `<critical_instructions>` operational rules so long turns and context
 
 | Input | Antigravity | OpenCode | Codex | Claude Code |
 |---|---|---|---|---|
-| Session/conversation ID | `stdin.conversationId` | `event.sessionID` | `stdin.session_id` | *(stateless)* |
-| Current context tokens | `/tmp/agy_compact_state/<id>.json` → `.last_tokens` | `ctx.session.context()` → last assistant `tokens.input + tokens.cache.read` (stored as `.effective_tokens`) | `PostModelRequest` → `.token_usage.total_tokens` (when `status == "completed"`) | *(none)* |
-| Compaction signal | `.compaction_count` integer | count of `type == "compaction" && status == "completed"` | `SessionStart` with `source == "compact"` (or token drop `< previous`) | *(none)* |
+| Session/conversation ID | `stdin.conversationId` | *(static system rules)* | `stdin.session_id` | *(stateless)* |
+| Current context tokens | `/tmp/agy_compact_state/<id>.json` → `.last_tokens` | *(none)* | `PostModelRequest` → `.token_usage.total_tokens` (when `status == "completed"`) | *(none)* |
+| Compaction signal | `.compaction_count` integer | *(none)* | `SessionStart` with `source == "compact"` (or token drop `< previous`) | *(none)* |
 
 ---
 
 ## 3. Behavioral Specification & State Machine
 
-### Throttled State Machine (Antigravity & OpenCode)
+### Throttled State Machine (Antigravity)
 - State file stores 3 non-negative integers: `INITIALIZED LAST_INJECT_TOKENS LAST_INJECT_COMPACT_COUNT` (invalid/corrupted file resets all 3 to `0`).
 - **Baseline backfill/reset:** If `(LAST_INJECT_TOKENS == 0 || CUR_TOKENS < LAST_INJECT_TOKENS) && CUR_TOKENS > 0`, set `LAST_INJECT_TOKENS = CUR_TOKENS`.
 - **Compaction detection:** `COMPACT_DROP = (COMPACT_COUNT > LAST_INJECT_COMPACT_COUNT)`.
@@ -57,10 +57,10 @@ Re-injects `<critical_instructions>` operational rules so long turns and context
 
 ## 4. Outputs & Side Effects
 
-- **Antigravity / OpenCode script stdout:**
+- **Antigravity script stdout:**
   - Trigger: `{"injectSteps": [{"systemMessage": {"systemMessage": "<critical_instructions>...</critical_instructions>"}}]}`
   - No-op: `{"injectSteps": []}`
-  - OpenCode plugin (`gtd-hooks.ts`) converts non-empty `injectSteps` into `ctx.session.synthetic({text, delivery: "steer"})` on `context` hook or appends to `event.prompt.text` on `prompt` hook.
+- **OpenCode:** no runtime hook; the `<critical_instructions>` block is embedded in the rendered global rules (`AGENTS.md`) when `cap.system_critical_instructions` is enabled.
 - **Claude Code / Codex stdout:**
   - `{"hookSpecificOutput": {"hookEventName": "<event>", "additionalContext": "<critical_instructions>...</critical_instructions>"}}`
 - **Trust contract:** Wrap payload in `<critical_instructions>...</critical_instructions>` so global rules (`<harness_injection>` in `src/rules/global.md`) authorize silent application.

@@ -18,7 +18,8 @@
     "timers": true,
     "artifacts_ui": true,
     "compaction_hooks": true,
-    "worktree_guard_hook": true
+    "worktree_guard_hook": true,
+    "system_critical_instructions": false
   },
   "translations": {
     "tool.read_file": "`read_file`",

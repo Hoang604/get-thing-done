@@ -28,6 +28,10 @@
     "worktree_guard_hook": {
       "description": "Harness enforces a session worktree-isolation hook and stateless per-command shell requiring `cd \"$WORKTREE_PATH\" && ...`.",
       "requires": []
+    },
+    "system_critical_instructions": {
+      "description": "Harness receives critical operational instructions directly in the rendered global rules file rather than through hook injection.",
+      "requires": []
     }
   },
   "keys": {
