@@ -5,16 +5,13 @@ import { resolve, sep } from "node:path";
 interface ShellSegment {
 	tokens: string[];
 	pipelineIndex: number;
-	hasStdoutRedirect: boolean;
+	writeRedirectTargets: string[];
 }
 
 interface GuardSuggestion {
-	kind: "read" | "edit";
 	files: string[];
-	lineRange: [number, number] | null;
+	source: string;
 }
-
-const STDOUT_REDIRECTS = new Set([">", ">>", ">|", "&>", "&>>", "1>", "1>>", "1>|"]);
 
 function scanSubstitution(cmd: string, start: number): number | null {
 	let i = start;
@@ -199,7 +196,24 @@ function lexShell(cmd: string): Array<{ kind: "word" | "op" | "redir"; text: str
 		while (i < cmd.length) {
 			const c = cmd[i];
 			if ([" ", "\t", "\r", "\n", ";", "|", "&"].includes(c)) break;
-			if (c === ">" || c === "<") break;
+			if (c === ">" || c === "<") {
+				// Numeric fd prefixes like 2> bind to the redirect instead of becoming command args.
+				if (!hadQuote && buf.length > 0 && /^\d+$/.test(buf.join(""))) {
+					const fd = buf.join("");
+					buf.length = 0;
+					if (c === ">" && i + 1 < cmd.length && [">", "&", "|"].includes(cmd[i + 1])) {
+						items.push({ kind: "redir", text: fd + cmd.slice(i, i + 2) });
+						i += 2;
+					} else if (c === "<" && cmd[i + 1] === "&") {
+						items.push({ kind: "redir", text: fd + "<&" });
+						i += 2;
+					} else {
+						items.push({ kind: "redir", text: fd + c });
+						i += 1;
+					}
+				}
+				break;
+			}
 			if (c === "'") {
 				hadQuote = true;
 				i++;
@@ -291,30 +305,38 @@ export function parseShellSegments(commandLine: string): ShellSegment[] | null {
 	const segments: ShellSegment[] = [];
 	let tokens: string[] = [];
 	let pipelineIndex = 0;
-	let hasStdoutRedirect = false;
+	let writeRedirectTargets: string[] = [];
 	let expectRedirTarget = false;
+	let expectWriteTarget = false;
 	const envRe = /^[A-Za-z_][A-Za-z0-9_]*=/;
 	const flush = (trailingOp: string) => {
-		if (tokens.length > 0 || hasStdoutRedirect) {
-			segments.push({ tokens: [...tokens], pipelineIndex, hasStdoutRedirect });
+		if (tokens.length > 0 || writeRedirectTargets.length > 0) {
+			segments.push({
+				tokens: [...tokens],
+				pipelineIndex,
+				writeRedirectTargets: [...writeRedirectTargets],
+			});
 			if (trailingOp !== "|") pipelineIndex++;
 		}
 		tokens = [];
-		hasStdoutRedirect = false;
+		writeRedirectTargets = [];
+		expectRedirTarget = false;
+		expectWriteTarget = false;
 	};
 	for (const item of items) {
 		if (item.kind === "op") {
-			expectRedirTarget = false;
 			flush(item.text);
 			continue;
 		}
 		if (item.kind === "redir") {
-			if (STDOUT_REDIRECTS.has(item.text)) hasStdoutRedirect = true;
 			expectRedirTarget = true;
+			expectWriteTarget = item.text.includes(">") && !item.text.endsWith("&");
 			continue;
 		}
 		if (expectRedirTarget) {
 			expectRedirTarget = false;
+			if (expectWriteTarget) writeRedirectTargets.push(item.text);
+			expectWriteTarget = false;
 			continue;
 		}
 		if (tokens.length === 0 && envRe.test(item.text)) continue;
@@ -324,39 +346,9 @@ export function parseShellSegments(commandLine: string): ShellSegment[] | null {
 	return segments;
 }
 
-const CAT_EXEMPT_FLAGS = new Set(["-A", "-v", "-e", "-E", "-t", "-T", "--show-all", "--show-nonprinting"]);
-const CAT_EXEMPT_SHORT = new Set(["A", "v", "e", "E", "t", "T"]);
-const SED_PRINT_RE = /^(\d+)(?:,(\d+))?p$/;
-const SED_QUIT_RE = /^(\d+)q$/;
-const SED_KEEP_RANGE_RE = /^(\d+)(?:,(\d+))?!d$/;
-
-function extractCatFiles(args: string[]): string[] | null {
-	const files: string[] = [];
-	let idx = 0;
-	while (idx < args.length) {
-		const tok = args[idx];
-		if (tok === "--") {
-			files.push(...args.slice(idx + 1));
-			break;
-		}
-		if (CAT_EXEMPT_FLAGS.has(tok) || tok === "-") return null;
-		if (tok.startsWith("-")) {
-			if (!tok.startsWith("--") && Array.from(tok.slice(1)).some((ch) => CAT_EXEMPT_SHORT.has(ch))) return null;
-			idx++;
-			continue;
-		}
-		files.push(tok);
-		idx++;
-	}
-	if (files.length === 0 || files.includes("-")) return null;
-	return files;
-}
-
-function parseSed(args: string[]): { isInPlace: boolean; files: string[]; isSafeRead: boolean } {
+function parseSed(args: string[]): { isInPlace: boolean; files: string[] } {
 	let isInPlace = false;
-	let hasN = false;
 	let hasScriptOpt = false;
-	const exprs: string[] = [];
 	let positionals: string[] = [];
 	let idx = 0;
 	while (idx < args.length) {
@@ -380,20 +372,13 @@ function parseSed(args: string[]): { isInPlace: boolean; files: string[]; isSafe
 			idx++;
 			continue;
 		}
-		if (tok === "-n" || tok === "--quiet" || tok === "--silent") {
-			hasN = true;
-			idx++;
-			continue;
-		}
 		if (tok === "-e" || tok === "--expression") {
 			hasScriptOpt = true;
-			if (idx + 1 < args.length) exprs.push(args[idx + 1]);
 			idx += 2;
 			continue;
 		}
 		if (tok.startsWith("--expression=")) {
 			hasScriptOpt = true;
-			exprs.push(tok.slice("--expression=".length));
 			idx++;
 			continue;
 		}
@@ -415,19 +400,9 @@ function parseSed(args: string[]): { isInPlace: boolean; files: string[]; isSafe
 					if (j + 1 >= short.length) idx++;
 					break;
 				}
-				if (ch === "n") {
-					hasN = true;
-					j++;
-					continue;
-				}
 				if (ch === "e") {
 					hasScriptOpt = true;
-					const rest = short.slice(j + 1);
-					if (rest) exprs.push(rest);
-					else if (idx + 1 < args.length) {
-						idx++;
-						exprs.push(args[idx]);
-					}
+					if (j + 1 >= short.length && idx + 1 < args.length) idx++;
 					break;
 				}
 				j++;
@@ -438,89 +413,20 @@ function parseSed(args: string[]): { isInPlace: boolean; files: string[]; isSafe
 		positionals.push(tok);
 		idx++;
 	}
-
 	if (isInPlace && !hasScriptOpt && positionals.length >= 3 && positionals[0] === "") {
 		positionals = positionals.slice(1);
 	}
-	let rawFiles: string[];
-	if (hasScriptOpt) {
-		rawFiles = positionals;
-	} else if (positionals.length > 0) {
-		exprs.push(positionals[0]);
-		rawFiles = positionals.slice(1);
-	} else {
-		rawFiles = [];
-	}
-	const files = rawFiles.filter((file) => file !== "-");
-	const commands = exprs
-		.flatMap((expr) => expr.split(/[;\n]/))
-		.map((command) => command.trim())
-		.filter((command) => command.length > 0);
-	let hasPrint = false;
-	let isSafeRead = commands.length > 0;
-	for (const command of commands) {
-		const print = command.match(SED_PRINT_RE);
-		if (print) {
-			const start = Number.parseInt(print[1], 10);
-			const end = print[2] !== undefined ? Number.parseInt(print[2], 10) : start;
-			if (!hasN || start < 1 || end < start) {
-				isSafeRead = false;
-				break;
-			}
-			hasPrint = true;
-			continue;
-		}
-		const quit = command.match(SED_QUIT_RE);
-		if (quit) {
-			const end = Number.parseInt(quit[1], 10);
-			if (end < 1) {
-				isSafeRead = false;
-				break;
-			}
-			continue;
-		}
-		const keep = command.match(SED_KEEP_RANGE_RE);
-		if (keep) {
-			const start = Number.parseInt(keep[1], 10);
-			const end = keep[2] !== undefined ? Number.parseInt(keep[2], 10) : start;
-			if (hasN || start < 1 || end < start) {
-				isSafeRead = false;
-				break;
-			}
-			continue;
-		}
-		isSafeRead = false;
-		break;
-	}
-	if (hasN && !hasPrint) isSafeRead = false;
-	return { isInPlace, files, isSafeRead };
+	const rawFiles = hasScriptOpt ? positionals : positionals.slice(1);
+	return { isInPlace, files: rawFiles.filter((file) => file !== "-") };
 }
 
-function formatReadSuggestion(files: string[], lineRange: [number, number] | null): string {
-	if (files.length === 1) {
-		if (lineRange !== null) {
-			const limit = lineRange[1] - lineRange[0] + 1;
-			return `read(path="${files[0]}", offset=${lineRange[0]}, limit=${limit})`;
-		}
-		return `read(path="${files[0]}")`;
-	}
-	return `read(...) in parallel for ${files.join(", ")}`;
+function formatEditSuggestion(files: string[], source: string): string {
+	return files.map((file) => `edit(path="${file}", edits=[...]) instead of ${source}`).join("; ");
 }
 
-function formatEditSuggestion(files: string[]): string {
-	if (files.length === 0) return 'edit(path="<file>", edits=[...]) instead of sed -i';
-	return files.map((file) => `edit(path="${file}", edits=[...]) instead of sed -i`).join("; ");
-}
-
-function formatSuggestion(suggestion: GuardSuggestion): string {
-	return suggestion.kind === "edit"
-		? formatEditSuggestion(suggestion.files)
-		: formatReadSuggestion(suggestion.files, suggestion.lineRange);
-}
-
-function isInsideTmp(file: string, cwd: string): boolean {
+function isExemptTarget(file: string, cwd: string): boolean {
 	const target = resolve(cwd, file);
-	return target === "/tmp" || target.startsWith(`/tmp${sep}`);
+	return target === "/tmp" || target.startsWith(`/tmp${sep}`) || target === "/dev/null";
 }
 
 function nextShellCwd(current: string, args: string[]): string {
@@ -540,66 +446,24 @@ function nextShellCwd(current: string, args: string[]): string {
 	return current;
 }
 
-function sedSuggestion(tokens: string[]): GuardSuggestion | null {
-	if (tokens[0] !== "sed") return null;
+function sedWriteSuggestion(tokens: string[]): GuardSuggestion | null {
 	const parsed = parseSed(tokens.slice(1));
-	if (parsed.isInPlace) return { kind: "edit", files: parsed.files, lineRange: null };
-	if (parsed.files.length > 0 && !parsed.isSafeRead) {
-		return { kind: "read", files: parsed.files, lineRange: null };
-	}
-	return null;
+	if (!parsed.isInPlace || parsed.files.length === 0) return null;
+	return { files: parsed.files, source: "sed -i" };
 }
 
 function pipelineSuggestions(stages: ShellSegment[]): GuardSuggestion[] {
 	const suggestions: GuardSuggestion[] = [];
-	if (stages.length === 1) {
-		const seg = stages[0];
-		if (seg.tokens.length === 0) return suggestions;
-		const exe = seg.tokens[0];
-		if (exe === "cat" && !seg.hasStdoutRedirect) {
-			const files = extractCatFiles(seg.tokens.slice(1));
-			if (files !== null) suggestions.push({ kind: "read", files, lineRange: null });
-			return suggestions;
+	for (const stage of stages) {
+		if (stage.tokens.length === 0) continue;
+		const exe = stage.tokens[0];
+		if (stage.writeRedirectTargets.length > 0 && (exe === "cat" || exe === "sed")) {
+			suggestions.push({ files: stage.writeRedirectTargets, source: `${exe} redirect` });
 		}
 		if (exe === "sed") {
-			const suggestion = sedSuggestion(seg.tokens);
+			const suggestion = sedWriteSuggestion(stage.tokens);
 			if (suggestion !== null) suggestions.push(suggestion);
-			return suggestions;
 		}
-		return suggestions;
-	}
-
-	if (
-		stages.length === 2 &&
-		stages[0].tokens.length > 0 &&
-		stages[1].tokens.length > 0 &&
-		!stages[0].hasStdoutRedirect &&
-		stages[0].tokens[0] === "cat" &&
-		stages[1].tokens[0] === "sed"
-	) {
-		const catFiles = extractCatFiles(stages[0].tokens.slice(1));
-		if (catFiles !== null && catFiles.length === 1) {
-			const parsedSed = parseSed(stages[1].tokens.slice(1));
-			if (parsedSed.isInPlace) {
-				suggestions.push({
-					kind: "edit",
-					files: parsedSed.files.length > 0 ? parsedSed.files : catFiles,
-					lineRange: null,
-				});
-			} else if (parsedSed.isSafeRead) {
-				return suggestions;
-			} else if (parsedSed.files.length === 0) {
-				suggestions.push({ kind: "read", files: catFiles, lineRange: null });
-			} else {
-				suggestions.push({ kind: "read", files: parsedSed.files, lineRange: null });
-			}
-			return suggestions;
-		}
-	}
-
-	for (const stage of stages) {
-		const suggestion = sedSuggestion(stage.tokens);
-		if (suggestion !== null) suggestions.push(suggestion);
 	}
 	return suggestions;
 }
@@ -621,20 +485,16 @@ export function evaluateShellCommandGuard(commandLine: string, cwd: string): { b
 			currentCwd = nextShellCwd(currentCwd, stages[0].tokens.slice(1));
 		}
 		for (const suggestion of pipelineSuggestions(stages)) {
-			if (suggestion.files.length === 0) {
-				suggestions.push(formatSuggestion(suggestion));
-				continue;
-			}
-			const guardedFiles = suggestion.files.filter((file) => !isInsideTmp(file, currentCwd));
+			const guardedFiles = suggestion.files.filter((file) => !isExemptTarget(file, currentCwd));
 			if (guardedFiles.length === 0) continue;
-			suggestions.push(formatSuggestion({ ...suggestion, files: guardedFiles }));
+			suggestions.push(formatEditSuggestion(guardedFiles, suggestion.source));
 		}
 	}
 	if (suggestions.length === 0) return null;
 	return {
 		block: true,
 		reason: [
-			"Blocked: use Pi's native `read`/`edit` tools instead of shell `cat`/`sed` on files:",
+			"Blocked: use Pi's native `edit` tool instead of shell `cat`/`sed` writes on files:",
 			...Array.from(new Set(suggestions)).map((item) => `- ${item}`),
 		].join("\n"),
 	};
@@ -664,7 +524,7 @@ export function isReadOnlyShellCommand(commandLine: string): boolean {
 	for (const segment of segments) {
 		const cmd = segment.tokens[0];
 		if (!cmd || !readCommands.has(cmd)) return false;
-		if (segment.hasStdoutRedirect) return false;
+		if (segment.writeRedirectTargets.length > 0) return false;
 		if (cmd === "sed" && parseSed(segment.tokens.slice(1)).isInPlace) return false;
 	}
 	return true;
