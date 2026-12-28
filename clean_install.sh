@@ -95,6 +95,7 @@ if has_harness "pi"; then
         "$TARGET_HOME/.pi/agent/extensions/timer"
         "$TARGET_HOME/.pi/agent/extensions/gtd-hooks"
         "$TARGET_HOME/.pi/agent/extensions/footer"
+        "$TARGET_HOME/.pi/agent/extensions/pi-notify-agent"
         "$TARGET_HOME/.pi/agent/agents/self.md"
     )
     for path in "${LEGACY_PATHS[@]}"; do
