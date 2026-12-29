@@ -41,6 +41,7 @@ const SUBAGENT_CHILD_ENV = "PI_SUBAGENT_CHILD";
 const SUBAGENT_REPORT_TYPE = "subagent-report";
 const SUBAGENT_REPORTING_EVENT = "gtd:subagent-reporting";
 const SUBAGENT_SYSTEM_PROMPT = `You are a subagent working under a parent agent. Your final response is not delivered to the parent; use the report_to_parent tool to deliver your final result. Call report_to_parent only when your assigned task is fully complete, or when you are blocked and need a decision from the parent. Do not call it for intermediate progress, status updates, timer waits, or nested subagent waits; continue working silently through those states.`;
+const FOLLOW_UP_REPORT_INSTRUCTION = `\n\nFor this follow-up, you must call the report_to_parent tool to deliver your final result; writing it directly in your response will not reach the parent agent.`;
 
 type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
 
@@ -935,9 +936,10 @@ export default function (pi: ExtensionAPI) {
 				};
 			}
 
+			const followUpMessage = `${params.message}${FOLLOW_UP_REPORT_INSTRUCTION}`;
 			if (managed.status === "running") {
 				try {
-					const disposition = await managed.client.steer(params.message);
+					const disposition = await managed.client.steer(followUpMessage);
 					return {
 						content: [{ type: "text", text: `Message queued to running subagent ${managed.id} (${disposition}).` }],
 						details: { isError: false, subagent_id: managed.id, status: managed.status },
@@ -961,7 +963,7 @@ export default function (pi: ExtensionAPI) {
 			} catch {
 				/* ignore */
 			}
-			runPromptInBackground(managed, params.message, startIndex);
+			runPromptInBackground(managed, followUpMessage, startIndex);
 			return {
 				content: [{ type: "text", text: `Message sent to subagent ${managed.id}.` }],
 				details: { isError: false, subagent_id: managed.id, status: managed.status },
