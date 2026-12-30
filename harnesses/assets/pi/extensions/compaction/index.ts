@@ -30,7 +30,7 @@ const COMPACTION_RULE = `Write a state handoff passing the cold read—using str
 
 Write an <active-skills> block containing <file>absolute path</file> entries: for every skill whose instructions currently govern remaining work, include the absolute path of its SKILL.md, and include the absolute path of every reference file whose contents currently directly govern how the remaining work is executed or decided. When none applies, write <active-skills></active-skills>.
 
-Write an <active-guides> block containing <file>absolute path</file> entries: for every guiding document on disk that defines what remaining work is or how its next step is determined (such as an implementation plan, round plan, implementation ledger, checkpoint, audit report, or specification), include its absolute path, listed in the order they govern the work. When none applies, write <active-guides></active-guides>.
+Write an <active-guides> block containing <file>absolute path</file> entries: for every guiding document on disk that defines what remaining work is or how its next step is determined (such as an implementation plan, round plan, implementation ledger, checkpoint, audit report, or specification), include its absolute path, listed in the order they govern the work. Never list any `AGENTS.md` file in `<active-guides>`: it is always already present at the top of context. When none applies, write <active-guides></active-guides>.
 
 ### 1. Context for governing user requests
 Identify each user request that still governs remaining work, write its requirement text in full, and under each state what the user was replying to and expand every reference or attachment from the summarized conversation into its full concrete content (omitting superseded or completed requests).
@@ -466,12 +466,14 @@ async function loadActiveGuideFiles(paths: string[], cwd: string): Promise<Activ
 		if (!isAbsolute(requestedPath)) {
 			throw new Error(`Active guide path must be absolute: ${requestedPath}`);
 		}
+		if (basename(requestedPath) === "AGENTS.md") continue;
 		let resolvedPath: string;
 		try {
 			resolvedPath = await realpath(requestedPath);
 		} catch {
 			throw new Error(`Active guide file does not exist: ${requestedPath}`);
 		}
+		if (basename(resolvedPath) === "AGENTS.md") continue;
 		const fileStat = await stat(resolvedPath);
 		if (!fileStat.isFile()) {
 			throw new Error(`Active guide path is not a regular file: ${requestedPath}`);
