@@ -41,7 +41,7 @@ Write in full the requirement text of every user request that still governs the 
 Record every state already reached that the remaining work starts from and that the next turn would otherwise redo or decide again, together with the reason for each taken decision that still constrains the remaining work.
 
 ### 3. Open state
-Record every piece of work not yet closed and state the next step the remaining work starts with. Record every fact the conversation established about the remaining work for which the next turn would otherwise re-derive the fact, contradict it, or rely on it unverified. When the remaining work relies on code already inspected in the conversation, write an <important-context> block here listing one absolute-path:start-end line per slice that contains that code, and write no conclusions or explanations inside the block. Omit <important-context> when no slice is needed. Keep the block within 24 slices; each path must be inside the workspace or /tmp/pi and within the file's current line count.
+Record every piece of work not yet closed and state the next step the remaining work starts with. Record every fact the conversation established about the remaining work for which the next turn would otherwise re-derive the fact, contradict it, or rely on it unverified. When the remaining work relies on code already inspected in the conversation, write an <important-context> block here. Every non-empty line inside <important-context> must be exactly one entry matching <absolute-path>:<start>-<end> and nothing else: no backticks, markdown, bullets, list markers, prefixes, labels, relative paths or bare file names, symbol lists, descriptions, conclusions, or prose; never put two entries on one line and never soft-wrap an entry. Each entry's path must be an absolute path starting with / inside the workspace or /tmp/pi, and its 1-based line numbers must satisfy end >= start and stay within the file's current line count. If code cannot be cited with such a valid entry, describe it only in this section's prose outside the block. Omit <important-context> entirely when no slice is needed. Keep the block within 24 slices.
 
 When a governing skill defines compaction state rules, follow them within these sections.
 
@@ -69,7 +69,7 @@ const MAX_ACTIVE_GUIDE_FILES = 8;
 const MAX_GUIDE_FILE_BYTES = 256 * 1024;
 const MAX_IMPORTANT_CONTEXT_SLICES = 24;
 const MAX_IMPORTANT_CONTEXT_BYTES = 256 * 1024;
-const GTD_PROMPT_VERSION = "gtd-compaction-v6";
+const GTD_PROMPT_VERSION = "gtd-compaction-v7";
 const COMPACT_THRESHOLD_TOKENS = 450_000;
 const MAX_REFERENCE_BYTES = 256 * 1024;
 const PLAN_ARTIFACT_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-plan(?:-round-\d+)?\.md$/;
