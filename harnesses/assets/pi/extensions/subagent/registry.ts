@@ -17,6 +17,7 @@ export interface SubagentRecord {
 	task: string;
 	cwd: string;
 	sessionFile: string;
+	parentSessionId: string;
 	// Empty when the subagent inherits the parent model.
 	model?: string;
 	// Empty when the subagent inherits the parent thinking level.
@@ -156,6 +157,7 @@ function parseRecord(value: unknown): SubagentRecord | null {
 		typeof obj.task !== "string" ||
 		typeof obj.cwd !== "string" ||
 		typeof obj.sessionFile !== "string" ||
+		typeof obj.parentSessionId !== "string" ||
 		typeof obj.approveProject !== "boolean" ||
 		typeof obj.status !== "string" ||
 		!statuses.includes(obj.status as PersistedSubagentStatus) ||
@@ -174,6 +176,7 @@ function parseRecord(value: unknown): SubagentRecord | null {
 		task: obj.task,
 		cwd: obj.cwd,
 		sessionFile: obj.sessionFile,
+		parentSessionId: obj.parentSessionId,
 		model: obj.model as string | undefined,
 		thinkingLevel: obj.thinkingLevel as string | undefined,
 		approveProject: obj.approveProject,

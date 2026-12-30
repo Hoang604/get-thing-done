@@ -69,6 +69,7 @@ interface ManagedSubagent {
 	client: RpcClient | null;
 	result: SingleResult;
 	sessionFile: string;
+	parentSessionId: string;
 	// Empty when the subagent inherits the parent model.
 	model?: string;
 	// Empty when the subagent inherits the parent thinking level.
@@ -371,6 +372,7 @@ async function createManagedAgent(
 	cwd: string,
 	dispatchDefaults: { model?: string; thinkingLevel?: ThinkingLevel },
 	approveProject: boolean,
+	parentSessionId: string,
 ): Promise<ManagedSubagent> {
 	const id = randomUUID();
 	ensureSubagentDirs();
@@ -401,6 +403,7 @@ async function createManagedAgent(
 		client: null,
 		result,
 		sessionFile: "",
+		parentSessionId,
 		model,
 		thinkingLevel,
 		tmpPromptDir: null,
@@ -433,6 +436,7 @@ async function createManagedAgent(
 			task,
 			cwd,
 			sessionFile: managed.sessionFile,
+			parentSessionId,
 			model,
 			thinkingLevel,
 			approveProject,
@@ -468,6 +472,9 @@ function extractReportText(message: unknown): string | null {
 
 export default function (pi: ExtensionAPI) {
 	const managedById = new Map<string, ManagedSubagent>();
+	const assertSessionOwnsSubagent = (id: string, ownerSessionId: string, parentSessionId: string): void => {
+		if (ownerSessionId !== parentSessionId) throw new Error(`Subagent ${id} belongs to another session.`);
+	};
 	const emitSettled = (id: string) => {
 		pi.events.emit("gtd:subagent-settled", { id });
 	};
@@ -497,15 +504,16 @@ export default function (pi: ExtensionAPI) {
 			managed.task,
 		);
 
-	const listSubagentLines = (): string[] => {
+	const listSubagentLines = (parentSessionId: string): string[] => {
 		const activeIds = new Set(managedById.keys());
 		const lines: string[] = [];
 		for (const managed of managedById.values()) {
-			if (managed.status === "killed") continue;
+			if (managed.status === "killed" || managed.parentSessionId !== parentSessionId) continue;
 			lines.push(formatManaged(managed));
 		}
 		for (const record of listSubagentRecords()) {
 			if (activeIds.has(record.id)) continue;
+			if (record.parentSessionId !== parentSessionId) continue;
 			if (record.status === "killed" || !record.sessionFile || !fs.existsSync(record.sessionFile)) {
 				try {
 					removeSubagentRecord(record.id);
@@ -524,42 +532,45 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	// Implemented below after lifecycle helpers are initialized; command handlers run later.
-	let resumeManagedAgent: (id: string) => Promise<ManagedSubagent>;
-	let killSubagentById: (id: string) => Promise<string>;
-	let setSubagentModel: (id: string, provider: string, modelId: string) => Promise<string>;
+	let resumeManagedAgent: (id: string, parentSessionId: string) => Promise<ManagedSubagent>;
+	let killSubagentById: (id: string, parentSessionId: string) => Promise<string>;
+	let setSubagentModel: (id: string, provider: string, modelId: string, parentSessionId: string) => Promise<string>;
 
 	pi.registerCommand("agents", {
 		description: "List and manage persistent subagents: /agents [list|resume <id>|kill <id>|model <id> <provider> <modelId>] (kill deletes permanently)",
 		handler: async (args, ctx) => {
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			const action = parts[0] ?? "list";
+			const sessionId = ctx.sessionManager.getSessionId();
 			try {
 				if (action === "list") {
-					const lines = listSubagentLines();
+					const lines = listSubagentLines(sessionId);
 					ctx.ui.notify(lines.length > 0 ? lines.join("\n") : "No subagents recorded.", "info");
 					return;
 				}
 				if (action === "resume") {
 					const id = parts[1];
 					if (!id) throw new Error("Usage: /agents resume <id>");
-					if (managedById.has(id)) {
+					const active = managedById.get(id);
+					if (active) {
+						assertSessionOwnsSubagent(id, active.parentSessionId, sessionId);
 						ctx.ui.notify(`Subagent ${id} is already active.`, "info");
 						return;
 					}
-					await resumeManagedAgent(id);
+					await resumeManagedAgent(id, sessionId);
 					ctx.ui.notify(`Resumed subagent ${id}.`, "info");
 					return;
 				}
 				if (action === "kill") {
 					const id = parts[1];
 					if (!id) throw new Error("Usage: /agents kill <id>");
-					ctx.ui.notify(await killSubagentById(id), "info");
+					ctx.ui.notify(await killSubagentById(id, sessionId), "info");
 					return;
 				}
 				if (action === "model") {
 					const [, id, provider, modelId] = parts;
 					if (!id || !provider || !modelId) throw new Error("Usage: /agents model <id> <provider> <modelId>");
-					const model = await setSubagentModel(id, provider, modelId);
+					const model = await setSubagentModel(id, provider, modelId, sessionId);
 					ctx.ui.notify(`Model for subagent ${id} set to ${model}.`, "info");
 					return;
 				}
@@ -673,11 +684,15 @@ export default function (pi: ExtensionAPI) {
 		})();
 	};
 
-	resumeManagedAgent = async (id: string): Promise<ManagedSubagent> => {
+	resumeManagedAgent = async (id: string, parentSessionId: string): Promise<ManagedSubagent> => {
 		const existing = managedById.get(id);
-		if (existing) return existing;
+		if (existing) {
+			assertSessionOwnsSubagent(id, existing.parentSessionId, parentSessionId);
+			return existing;
+		}
 		const record = readSubagentRecord(id);
 		if (!record) throw new Error(`Unknown subagent: "${id}"`);
+		assertSessionOwnsSubagent(id, record.parentSessionId, parentSessionId);
 		if (record.status === "killed") throw new Error(`Subagent ${id} was killed and cannot be resumed.`);
 		if (!record.sessionFile || !fs.existsSync(record.sessionFile)) {
 			throw new Error(`Subagent session file not found for ${id}.`);
@@ -703,6 +718,7 @@ export default function (pi: ExtensionAPI) {
 			client: null,
 			result,
 			sessionFile: record.sessionFile,
+			parentSessionId: record.parentSessionId,
 			model: record.model,
 			thinkingLevel: record.thinkingLevel,
 			tmpPromptDir: null,
@@ -757,11 +773,11 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	killSubagentById = async (id: string): Promise<string> => {
-		const pending = managedById.get(id)?.stopPromise;
-		if (pending) await pending;
+	killSubagentById = async (id: string, parentSessionId: string): Promise<string> => {
 		const managed = managedById.get(id);
 		if (managed) {
+			assertSessionOwnsSubagent(id, managed.parentSessionId, parentSessionId);
+			if (managed.stopPromise) await managed.stopPromise;
 			managed.status = "killed";
 			managed.result.status = "aborted";
 			managed.result.errorMessage ||= "Subagent was killed";
@@ -775,6 +791,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const record = readSubagentRecord(id);
 		if (!record) throw new Error(`Unknown subagent: "${id}"`);
+		assertSessionOwnsSubagent(id, record.parentSessionId, parentSessionId);
 		if (isOwnerAlive(record.owner) && record.owner.pid !== process.pid) {
 			throw new Error(`Subagent ${id} is active in another process.`);
 		}
@@ -783,13 +800,15 @@ export default function (pi: ExtensionAPI) {
 		return `Killed subagent ${id}.`;
 	};
 
-	setSubagentModel = async (id: string, provider: string, modelId: string): Promise<string> => {
+	setSubagentModel = async (id: string, provider: string, modelId: string, parentSessionId: string): Promise<string> => {
 		const normalizedProvider = provider.trim();
 		const normalizedModel = modelId.trim();
 		if (!normalizedProvider || !normalizedModel) throw new Error("provider and model_id are required.");
 		const managed = managedById.get(id);
 		const record = readSubagentRecord(id);
 		if (!managed && !record) throw new Error(`Unknown subagent: "${id}"`);
+		if (managed) assertSessionOwnsSubagent(id, managed.parentSessionId, parentSessionId);
+		if (record) assertSessionOwnsSubagent(id, record.parentSessionId, parentSessionId);
 		if (managed?.status === "killed" || record?.status === "killed") {
 			throw new Error(`Subagent ${id} was killed and its model cannot be changed.`);
 		}
@@ -872,6 +891,7 @@ export default function (pi: ExtensionAPI) {
 					cwd,
 					dispatchDefaults,
 					ctx.isProjectTrusted(),
+					ctx.sessionManager.getSessionId(),
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -912,15 +932,26 @@ export default function (pi: ExtensionAPI) {
 		parameters: SendMessageParams,
 		executionMode: "sequential",
 
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const parentSessionId = ctx.sessionManager.getSessionId();
 			let managed = managedById.get(params.subagent_id);
-			if (managed?.stopPromise) {
-				await managed.stopPromise;
-				managed = managedById.get(params.subagent_id);
+			if (managed) {
+				try {
+					assertSessionOwnsSubagent(params.subagent_id, managed.parentSessionId, parentSessionId);
+				} catch (error) {
+					return {
+						content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+						details: { isError: true, subagent_id: params.subagent_id },
+					};
+				}
+				if (managed.stopPromise) {
+					await managed.stopPromise;
+					managed = managedById.get(params.subagent_id);
+				}
 			}
 			if (!managed) {
 				try {
-					managed = await resumeManagedAgent(params.subagent_id);
+					managed = await resumeManagedAgent(params.subagent_id, parentSessionId);
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
 					return {
@@ -998,9 +1029,9 @@ export default function (pi: ExtensionAPI) {
 		parameters: ManageSubagentsParams,
 		executionMode: "sequential",
 
-		async execute(_toolCallId, params, _signal, _onUpdate, _ctx) {
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			if (params.action === "list") {
-				const lines = listSubagentLines();
+				const lines = listSubagentLines(ctx.sessionManager.getSessionId());
 				if (lines.length === 0) {
 					return {
 						content: [{ type: "text", text: "No subagents recorded." }],
@@ -1020,15 +1051,18 @@ export default function (pi: ExtensionAPI) {
 					details: { isError: true, action: params.action },
 				};
 			}
+			const sessionId = ctx.sessionManager.getSessionId();
 			try {
 				if (params.action === "resume") {
-					if (managedById.has(targetId)) {
+					const active = managedById.get(targetId);
+					if (active) {
+						assertSessionOwnsSubagent(targetId, active.parentSessionId, sessionId);
 						return {
 							content: [{ type: "text", text: `Subagent ${targetId} is already active.` }],
 							details: { isError: false, action: "resume", subagent_id: targetId },
 						};
 					}
-					await resumeManagedAgent(targetId);
+					await resumeManagedAgent(targetId, sessionId);
 					return {
 						content: [{ type: "text", text: `Resumed subagent ${targetId}.` }],
 						details: { isError: false, action: "resume", subagent_id: targetId },
@@ -1040,13 +1074,13 @@ export default function (pi: ExtensionAPI) {
 					if (!provider || !modelId) {
 						throw new Error("action='set_model' requires provider and model_id.");
 					}
-					const model = await setSubagentModel(targetId, provider, modelId);
+					const model = await setSubagentModel(targetId, provider, modelId, sessionId);
 					return {
 						content: [{ type: "text", text: `Model for subagent ${targetId} set to ${model}.` }],
 						details: { isError: false, action: "set_model", subagent_id: targetId, model },
 					};
 				}
-				const message = await killSubagentById(targetId);
+				const message = await killSubagentById(targetId, sessionId);
 				return {
 					content: [{ type: "text", text: message }],
 					details: { isError: false, action: "kill", subagent_id: targetId },
