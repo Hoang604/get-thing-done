@@ -360,8 +360,15 @@ function storeReadyResult(state: RuntimeState, snapshot: Snapshot, result: Compa
 	});
 }
 
-function warnBackgroundFailure(ctx: ExtensionContext, state: RuntimeState, reason: "timed out" | "failed"): void {
-	if (ctx.hasUI) ctx.ui.notify(`${state.adapterLabel}: background summary ${reason}. Pi can still compact normally.`, "warning");
+function warnBackgroundFailure(
+	ctx: ExtensionContext,
+	state: RuntimeState,
+	reason: "timed out" | "failed",
+	detail?: string,
+): void {
+	if (!ctx.hasUI) return;
+	const suffix = detail?.trim() ? ` (${detail.trim()})` : "";
+	ctx.ui.notify(`${state.adapterLabel}: background summary ${reason}${suffix}. Pi can still compact normally.`, "warning");
 }
 
 function scheduleTimeout(
@@ -380,7 +387,7 @@ function scheduleTimeout(
 		if (state.status !== "pending" || state.jobId !== jobId) return;
 		markStale(state, InvalidationReason.TIMEOUT);
 		setCliStatus(deps, ctx, state, undefined);
-		warnBackgroundFailure(ctx, state, "timed out");
+		warnBackgroundFailure(ctx, state, "timed out", `limit ${timeoutMs}ms`);
 	}, timeoutMs);
 }
 
@@ -478,7 +485,7 @@ export function startAsyncJobWithDeps(
 			if (!result.summary.trim()) {
 				recordEmptySummaryFailure(state);
 				setCliStatus(deps, ctx, state, undefined);
-				warnBackgroundFailure(ctx, state, "failed");
+				warnBackgroundFailure(ctx, state, "failed", state.error);
 				return;
 			}
 
@@ -497,7 +504,7 @@ export function startAsyncJobWithDeps(
 			}
 			recordBackgroundFailure(state, error);
 			setCliStatus(deps, ctx, state, undefined);
-			warnBackgroundFailure(ctx, state, "failed");
+			warnBackgroundFailure(ctx, state, "failed", state.error);
 		});
 	return "started";
 }
