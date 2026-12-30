@@ -55,7 +55,7 @@ export default function (pi: ExtensionAPI): void {
 						key: string;
 						totals: UsageTotals;
 						netInput: number;
-						latestCacheHitRate: number | undefined;
+						cacheHitRate: number | undefined;
 				  }
 				| undefined;
 
@@ -74,7 +74,6 @@ export default function (pi: ExtensionAPI): void {
 						let netInput = 0;
 						let prevStepInput = 0;
 						let prevStepOutput = 0;
-						let latestCacheHitRate: number | undefined;
 						for (const entry of ctx.sessionManager.getEntries()) {
 							if (entry.type === "usage") {
 								addUsage(totals, entry.usage);
@@ -90,7 +89,6 @@ export default function (pi: ExtensionAPI): void {
 									}
 									prevStepInput = stepInput;
 									prevStepOutput = usage.output;
-									latestCacheHitRate = (usage.cacheRead / stepInput) * 100;
 								}
 							} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
 								addUsage(totals, entry.message.usage);
@@ -98,10 +96,29 @@ export default function (pi: ExtensionAPI): void {
 								addUsage(totals, entry.usage);
 							}
 						}
-						cached = { sessionManager: ctx.sessionManager, key, totals, netInput, latestCacheHitRate };
+						let cacheReadTotal = 0;
+						let baselineTotal = 0;
+						let prevStepTokens = 0;
+						for (const entry of ctx.sessionManager.getBranch()) {
+							if (entry.type === "compaction" || entry.type === "branch_summary") {
+								prevStepTokens = 0;
+								continue;
+							}
+							if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+							const usage = entry.message.usage;
+							const stepInput = usage.input + usage.cacheRead + usage.cacheWrite;
+							if (stepInput <= 0) continue;
+							if (prevStepTokens > 0) {
+								cacheReadTotal += usage.cacheRead;
+								baselineTotal += prevStepTokens;
+							}
+							prevStepTokens = stepInput + usage.output;
+						}
+						const cacheHitRate = baselineTotal > 0 ? (cacheReadTotal / baselineTotal) * 100 : undefined;
+						cached = { sessionManager: ctx.sessionManager, key, totals, netInput, cacheHitRate };
 					}
 
-					const { totals, netInput, latestCacheHitRate } = cached;
+					const { totals, netInput, cacheHitRate } = cached;
 					const usage = ctx.getContextUsage();
 					const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 					const contextPercent =
@@ -119,7 +136,7 @@ export default function (pi: ExtensionAPI): void {
 						`input ${formatTokens(totals.input)}`,
 						`output ${formatTokens(totals.output)}`,
 						`cache ${formatTokens(totals.cacheRead)}`,
-						latestCacheHitRate === undefined ? "hit --" : `hit ${latestCacheHitRate.toFixed(1)}%`,
+						cacheHitRate === undefined ? "hit --" : `hit ${cacheHitRate.toFixed(2)}%`,
 					];
 					if (totals.cacheWrite > 0) stats.push(`write ${formatTokens(totals.cacheWrite)}`);
 					stats.push(`cost $${totals.cost.toFixed(3)}`);

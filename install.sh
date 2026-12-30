@@ -293,6 +293,14 @@ if has_harness "pi" && [ -d "$PI_ASSETS_DIR" ]; then
             cp "$agent_file" "$PI_AGENT_DIR/agents/$(basename "$agent_file")"
         done
     fi
+
+    USAGE_METRICS_CLI="$PI_AGENT_DIR/extensions/usage-metrics/cli.ts"
+    if [ -f "$USAGE_METRICS_CLI" ]; then
+        chmod +x "$USAGE_METRICS_CLI"
+        mkdir -p "$TARGET_HOME/.local/bin"
+        ln -sf "$USAGE_METRICS_CLI" "$TARGET_HOME/.local/bin/pi-usage-report"
+        node "$USAGE_METRICS_CLI" --import >/dev/null 2>&1 || true
+    fi
 fi
 
 echo ""
