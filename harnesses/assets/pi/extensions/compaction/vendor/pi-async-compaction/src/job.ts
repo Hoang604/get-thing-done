@@ -9,7 +9,7 @@ import { emitLifecycleEvent, getLifecycleDurationMs } from "./diagnostics";
 import { getAbortInvalidationReason, getStatusKey, markStale, nextJobId } from "./runtime-state";
 import type { AsyncCompactionDetails, JobCorrelation, LocalCompactionPreparation, ReadyJob, ResolvedCompactionSettings, RuntimeState, Snapshot } from "./types";
 import { getReadyJobContextInvalidationReason } from "./validation";
-import { getAsyncCompactionMarker, getCompactionSettings, getRetrySettings, getStartRatio, getStartWindow, getTimeoutMs, isEnabled } from "./utils";
+import { getAsyncCompactionMarker, getCompactionSettings, getRetrySettings, getTimeoutMs, isEnabled } from "./utils";
 
 function getReadyJobReplacementReason(
 	ready: ReadyJob,
@@ -23,15 +23,9 @@ function canApplyReadyCompaction(ctx: ExtensionContext): boolean {
 	return ctx.isIdle() && !ctx.hasPendingMessages();
 }
 
-function shouldApplyAtTurnBoundary(ctx: ExtensionContext, deps: StartAsyncJobDependencies): boolean {
+function canApplyAtTurnBoundary(ctx: ExtensionContext): boolean {
 	// Queued messages do not block a boundary draft: Pi commits it before it sends them.
-	if (ctx.isIdle()) return false;
-	if (!ctx.signal || ctx.signal.aborted) return false;
-
-	const usage = ctx.getContextUsage();
-	if (!usage || usage.tokens === null || usage.contextWindow <= 0) return false;
-
-	return usage.tokens > Math.floor(usage.contextWindow * deps.getStartRatio());
+	return !ctx.isIdle() && ctx.signal !== undefined && !ctx.signal.aborted;
 }
 
 function normalizeProviderHeaders(headers: ProviderHeaders | undefined): Record<string, string> | undefined {
@@ -94,7 +88,6 @@ interface StartAsyncJobDependencies {
 		signal: AbortSignal,
 	) => Promise<CompactionResult>;
 	readonly getCompactionSettings: (ctx: ExtensionContext) => ResolvedCompactionSettings;
-	readonly getStartRatio: () => number;
 	readonly getTimeoutMs: () => number;
 	readonly isEnabled: () => boolean;
 	readonly setCliStatus: (ctx: ExtensionContext, statusKey: string, text: string | undefined) => void;
@@ -117,15 +110,12 @@ export type StartAsyncJobOutcome =
 	| "model_missing"
 	| "settings_disabled"
 	| "context_unknown"
-	| "start_window_empty"
-	| "below_threshold"
 	| "above_force_threshold"
 	| "nothing_to_compact";
 
 const defaultStartAsyncJobDependencies: StartAsyncJobDependencies = {
 	buildAsyncCompactionResult,
 	getCompactionSettings,
-	getStartRatio,
 	getTimeoutMs,
 	isEnabled,
 	setCliStatus: (ctx, statusKey, text) => {
@@ -227,7 +217,7 @@ export function proposeBoundaryCompaction(
 		setCliStatus(deps, ctx, state, undefined);
 		return undefined;
 	}
-	if (!shouldApplyAtTurnBoundary(ctx, deps)) return undefined;
+	if (!canApplyAtTurnBoundary(ctx)) return undefined;
 	const ready = state.ready;
 	const correlation = handOffReadyJob(state, ready);
 	state.boundaryProposal = { ...correlation, leafId: ctx.sessionManager.getLeafId() };
@@ -396,18 +386,11 @@ function scheduleTimeout(
 
 function getAutomaticStartBlocker(
 	ctx: ExtensionContext,
-	deps: StartAsyncJobDependencies,
 	settings: ResolvedCompactionSettings,
 ): StartAsyncJobOutcome | undefined {
 	const usage = ctx.getContextUsage();
 	if (!usage || usage.tokens === null || usage.contextWindow <= 0) return "context_unknown";
-
-	// Pi's shouldCompact checks the final trigger threshold; async starts earlier and must keep its own window.
-	const startWindow = getStartWindow(usage.contextWindow, deps.getStartRatio(), settings.reserveTokens);
-	if (startWindow.kind === "unknown") return "context_unknown";
-	if (startWindow.kind === "empty") return "start_window_empty";
-	if (usage.tokens <= startWindow.startThreshold) return "below_threshold";
-	if (usage.tokens > startWindow.forceThreshold) return "above_force_threshold";
+	if (usage.tokens > usage.contextWindow - settings.reserveTokens) return "above_force_threshold";
 	return undefined;
 }
 
@@ -450,7 +433,7 @@ export function startAsyncJobWithDeps(
 	if (!settings.enabled) return "settings_disabled";
 
 	if (!options.force) {
-		const blocker = getAutomaticStartBlocker(ctx, deps, settings);
+		const blocker = getAutomaticStartBlocker(ctx, settings);
 		if (blocker) return blocker;
 	}
 

@@ -2,24 +2,8 @@ import type { Api, Model, RetryPolicy, Usage } from "@earendil-works/pi-ai";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ExtensionContext, ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { buildSessionContext, calculateContextTokens, estimateTokens, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { BUILTIN_ADAPTER_ID, DEFAULT_START_RATIO, DEFAULT_TIMEOUT_MS } from "./constants";
+import { BUILTIN_ADAPTER_ID, DEFAULT_TIMEOUT_MS } from "./constants";
 import type { AsyncCompactionMarker, ReadyJob, ResolvedCompactionSettings } from "./types";
-
-type StartWindow =
-	| {
-			readonly kind: "unknown";
-	  }
-	| {
-			readonly kind: "empty";
-			readonly contextWindow: number;
-			readonly startRatio: number;
-			readonly reserveTokens: number;
-	  }
-	| {
-			readonly kind: "available";
-			readonly startThreshold: number;
-			readonly forceThreshold: number;
-	  };
 
 function readNumberSetting(name: string, defaultValue: number): number {
 	const value = process.env[name];
@@ -28,26 +12,12 @@ function readNumberSetting(name: string, defaultValue: number): number {
 	return Number.isFinite(parsed) ? parsed : defaultValue;
 }
 
-export function getStartRatio(): number {
-	return Math.max(0, Math.min(1, readNumberSetting("PI_ASYNC_PREFIX_COMPACTION_START_RATIO", DEFAULT_START_RATIO)));
-}
-
 export function getTimeoutMs(): number {
 	return Math.max(0, Math.floor(readNumberSetting("PI_ASYNC_PREFIX_COMPACTION_TIMEOUT_MS", DEFAULT_TIMEOUT_MS)));
 }
 
 export function isEnabled(): boolean {
 	return process.env.PI_ASYNC_PREFIX_COMPACTION !== "0";
-}
-
-export function getStartWindow(contextWindow: number | undefined, startRatio: number, reserveTokens: number): StartWindow {
-	if (!contextWindow || contextWindow <= 0) return { kind: "unknown" };
-	const startThreshold = Math.floor(contextWindow * startRatio);
-	const forceThreshold = contextWindow - reserveTokens;
-	if (startThreshold >= forceThreshold) {
-		return { kind: "empty", contextWindow, startRatio, reserveTokens };
-	}
-	return { kind: "available", startThreshold, forceThreshold };
 }
 
 export function modelKey(model: Model<Api>): string {

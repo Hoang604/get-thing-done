@@ -83,8 +83,6 @@ function formatManualStartOutcome(outcome: StartAsyncJobOutcome): string | undef
 		model_missing: "model unavailable",
 		settings_disabled: "Pi compaction disabled",
 		context_unknown: "context usage unknown",
-		start_window_empty: "start window empty",
-		below_threshold: "below threshold",
 		above_force_threshold: "past compaction threshold",
 		nothing_to_compact: "nothing to compact",
 	};
@@ -102,12 +100,16 @@ function invalidateActiveJob(ctx: ExtensionContext, state: RuntimeState, reason:
 	clearCliStatus(ctx, state);
 }
 
+export interface RegisteredAsyncCompaction {
+	startAsyncJob(ctx: ExtensionContext, force?: boolean): StartAsyncJobOutcome;
+}
+
 export function registerAsyncCompaction<TPrepared, TResult>(
 	pi: ExtensionAPI,
 	adapter: AsyncCompactionAdapter<TPrepared, TResult>,
 	options: RegisterAsyncCompactionOptions = {},
 	injectedDeps: Partial<AsyncCompactionCoreDependencies> = {},
-): void {
+): RegisteredAsyncCompaction {
 	const jobAdapter = eraseAdapter(adapter);
 	validateAdapterRegistration(pi, jobAdapter);
 	const deps = { ...defaultCoreDependencies, ...injectedDeps };
@@ -148,9 +150,6 @@ export function registerAsyncCompaction<TPrepared, TResult>(
 			// Starting another job here would snapshot the pre-compaction branch.
 			return { entries: [...event.entries, draft] };
 		}
-		// getBranch() cannot see earlier handlers' drafts until Pi commits this boundary.
-		if (event.entries.some((entry) => entry.type === "context_edit" || entry.type === "compaction")) return;
-		deps.startAsyncJob(ctx, state, { adapter: jobAdapter, force: false });
 		return undefined;
 	});
 
@@ -233,4 +232,9 @@ export function registerAsyncCompaction<TPrepared, TResult>(
 			},
 		});
 	}
+
+	return {
+		startAsyncJob: (ctx, force = false) =>
+			deps.startAsyncJob(ctx, state, { adapter: jobAdapter, force }),
+	};
 }
