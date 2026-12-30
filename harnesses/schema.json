@@ -25,6 +25,14 @@
       "description": "Harness runs pre-compaction context-budget warnings / 1-step tool deferral and uses the `<summary>` / `<CONTEXT_SUMMARY>` compaction protocol.",
       "requires": []
     },
+    "compaction_protocol_in_rules": {
+      "description": "The rendered global rules file includes the Compaction Summary Protocol and Context Loss Protocol bullets.",
+      "requires": []
+    },
+    "compaction_auto_context": {
+      "description": "Harness injects the `<active-skills>`/`<active-guides>` files and `<important-context>` slices into context after compaction; other harnesses require the agent to read their listed paths.",
+      "requires": []
+    },
     "worktree_guard_hook": {
       "description": "Harness enforces a session worktree-isolation hook and stateless per-command shell requiring `cd \"$WORKTREE_PATH\" && ...`.",
       "requires": []

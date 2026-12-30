@@ -18,6 +18,8 @@
     "timers": true,
     "artifacts_ui": true,
     "compaction_hooks": true,
+    "compaction_protocol_in_rules": true,
+    "compaction_auto_context": false,
     "worktree_guard_hook": true,
     "system_critical_instructions": false
   },

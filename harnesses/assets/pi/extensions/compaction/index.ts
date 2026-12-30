@@ -26,36 +26,50 @@ const COMPACTION_SYSTEM_PROMPT = `You are a context summarization assistant. You
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
 
-const COMPACTION_RULE = `Write a state handoff passing the cold read—using strictly the active-skills and active-guides blocks and the two sections below—so a fresh turn seeing the current system/user rules, this summary, the active-skill and active-guide files listed in those blocks, and disk files can continue without asking back or repeating work. Record only volatile state not already on disk, pointing to governing skills and guiding documents on disk rather than restating their contents. When a user message triggered /compact, apply inside the summary only directives that govern which context survives compaction, and for any question or task deliverable in that message preserve only the volatile facts the revived turn needs to execute it—never answer questions or execute task deliverables inside the summary:
+const COMPACTION_RULE = `Write a state handoff so a fresh turn seeing the current system/user rules, this summary, the loaded skill and guide files, and disk files can finish the remaining work without asking back or repeating work. Record only state that disk files do not already hold, pointing to governing files rather than restating their contents. When a user message triggered /compact, apply inside the summary only directives that govern which context survives compaction, and for any question or task deliverable in that message preserve only the volatile facts the revived turn needs to execute it—never answer questions or execute task deliverables inside the summary. Before emitting each section, identify every concrete item in the conversation that falls under that section's rule and rule on each item individually while holding the other items fixed, then write the section strictly from those rulings.
 
-Write an <active-skills> block containing <file>absolute path</file> entries: for every skill whose instructions currently govern remaining work, include the absolute path of its SKILL.md, and include the absolute path of every reference file whose contents currently directly govern how the remaining work is executed or decided. When none applies, write <active-skills></active-skills>.
+Write both blocks with <file>absolute path</file> entries; when a block has no entries, write it as <active-skills></active-skills> or <active-guides></active-guides>.
 
-Write an <active-guides> block containing <file>absolute path</file> entries: for every guiding document on disk that defines what remaining work is or how its next step is determined (such as an implementation plan, round plan, implementation ledger, checkpoint, audit report, or specification), include its absolute path, listed in the order they govern the work. Never list any \`AGENTS.md\` file in \`<active-guides>\`: it is always already present at the top of context. When none applies, write <active-guides></active-guides>.
+Write an <active-skills> block listing every skill or reference file whose contents govern how the remaining work is executed or decided (at most 32 files, each an existing SKILL.md or references/*.md file under a skill directory).
+
+Write an <active-guides> block listing every document on disk that defines what the remaining work is or determines its next step (at most 8 files, inside the workspace or /tmp/pi, never an AGENTS.md file).
 
 ### 1. Context for governing user requests
-Identify each user request that still governs remaining work, write its requirement text in full, and under each state what the user was replying to and expand every reference or attachment from the summarized conversation into its full concrete content (omitting superseded or completed requests).
+Write in full the requirement text of every user request that still governs the remaining work, and under each state what the user was replying to, record the answers the user gave to questions asked about it, and expand every reference or attachment from the conversation into its full concrete content.
 
-### 2. Settled state and open work
-Record every live subagent or background-task handle, unresolved failure, and falsified approach with the evidence that ruled it out (omitting resolved transient errors), together with workspace state by regime:
-- **When** the governing skill defines compaction state rules: follow that skill's rules.
-- **When** a guiding document on disk defines the work: record only the progress cursor (completed milestones, steps, and \`file:line\` edits on disk, plus post-save distilled code findings or deviations not yet written to disk) and reference the guiding document path for remaining work without restating or summarizing uncompleted steps.
-- **When** no guiding document exists on disk: assert as settled only completed disk edits, explicit user decisions not already recorded in Section 1, every verified runtime observation not on disk, and every conclusion, contract, and \`file:line\` site distilled from already-inspected target code slices that remaining work needs to decide, rule, plan, or answer without re-running or re-opening them; record any unverified conclusion as an open claim under judgment with its observations so far; and carry over any open target category in the user's own words with where its members live, separating already-inspected members from the open search rather than listing found members as if complete.`;
+### 2. Settled work
+Record every state already reached that the remaining work starts from and that the next turn would otherwise redo or decide again, together with the reason for each taken decision that still constrains the remaining work.
 
-const UPDATE_RULE = `Update the existing structured summary with new information from the conversation above while keeping the same format.
+### 3. Open state
+Record every piece of work not yet closed and state the next step the remaining work starts with. Record every fact the conversation established about the remaining work for which the next turn would otherwise re-derive the fact, contradict it, or rely on it unverified. When the remaining work relies on code already inspected in the conversation, write an <important-context> block here listing one absolute-path:start-end line per slice that contains that code, and write no conclusions or explanations inside the block. Omit <important-context> when no slice is needed. Keep the block within 24 slices; each path must be inside the workspace or /tmp/pi and within the file's current line count.
 
-Rules:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE Section 2 as work completes and new work appears
-- UPDATE <active-skills> so it lists only the skill and reference files whose contents currently govern remaining work
-- UPDATE <active-guides> so it lists only the guiding documents that currently define remaining work
-- PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it`;
+When a governing skill defines compaction state rules, follow them within these sections.
+
+Output shape example:
+<active-guides>
+<file>/tmp/pi/shelf-plan.md</file>
+</active-guides>
+
+### 1. Context for governing user requests
+User request: Rearrange the bookshelf by subject.
+
+### 2. Settled work
+Shelf plan written at /tmp/pi/shelf-plan.md (progress cursor: step 1 of 3 complete).
+
+### 3. Open state
+Step 2 (group books by subject) not started, next step: read the shelf-plan subject list; plan direction alphabetical order ruled out because the user asked for subject order.
+<important-context>
+/workspace/shelf-plan.md:10-24
+</important-context>`;
+
+const UPDATE_RULE = `Update the existing structured summary so that every entry in it holds for the remaining work at the end of the conversation and sits in the section whose rule it meets.`;
 
 const MAX_ACTIVE_SKILL_FILES = 32;
 const MAX_ACTIVE_GUIDE_FILES = 8;
 const MAX_GUIDE_FILE_BYTES = 256 * 1024;
-const GTD_PROMPT_VERSION = "gtd-compaction-v2";
+const MAX_IMPORTANT_CONTEXT_SLICES = 24;
+const MAX_IMPORTANT_CONTEXT_BYTES = 256 * 1024;
+const GTD_PROMPT_VERSION = "gtd-compaction-v6";
 const COMPACT_THRESHOLD_TOKENS = 450_000;
 const MAX_REFERENCE_BYTES = 256 * 1024;
 const PLAN_ARTIFACT_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*-implementation-plan(?:-round-\d+)?\.md$/;
@@ -65,7 +79,7 @@ const REFERENCE_PATH_RE = /(?:file:\/\/)?((?:~|\/)[^\s`'"<>()[\]]+\/references\/
 const CHECKPOINT_RE = /^\s*-\s+\*\*Pre-Compaction Checkpoint \(([^()\r\n]+)\):\*\*\s+(.+?)\s*$/m;
 const PREMATURE_TAG_RE = /^[ \t]*<\/?summary>[ \t]*$|(?:^|\n)[ \t]*<summary>[ \t]*\r?\n[ \t]*(?:#{1,6}|\d+[\.)]|[-*]|\*\*)/im;
 const PREMATURE_HEADING_RE =
-	/^[ \t]*(?:#{1,6}[ \t]*(?:\d+[\.)][ \t]*)?|(?:\d+[\.)]|[-*])[ \t]+\*{0,2}|\*\*)(?:Context for governing[ \t]+`?#?[ \t]*User Requests`?|Read-next working set|Settled state and open work)\b/im;
+	/^[ \t]*(?:#{1,6}[ \t]*(?:\d+[\.)][ \t]*)?|(?:\d+[\.)]|[-*])[ \t]+\*{0,2}|\*\*)(?:Context for governing[ \t]+`?#?[ \t]*User Requests`?|Settled work|Open state)\b|<important-context>/im;
 
 interface ActiveFile {
 	path: string;
@@ -405,6 +419,46 @@ function parseActiveGuidePaths(summary: string): string[] | null {
 	return parseActiveFilePaths(summary, "active-guides", MAX_ACTIVE_GUIDE_FILES, "active guide files");
 }
 
+interface ImportantContextSlice {
+	readonly path: string;
+	readonly start: number;
+	readonly end: number;
+}
+
+const IMPORTANT_CONTEXT_ENTRY_RE = /^(\/.+):(\d+)-(\d+)$/;
+
+function parseImportantContextSlices(summary: string): ImportantContextSlice[] | null {
+	const block = summary.match(/<important-context>([\s\S]*?)<\/important-context>/);
+	if (!block) return null;
+	const slices: ImportantContextSlice[] = [];
+	const seen = new Set<string>();
+	for (const rawLine of block[1].split("\n")) {
+		const line = rawLine.trim();
+		if (line.length === 0) continue;
+		const match = IMPORTANT_CONTEXT_ENTRY_RE.exec(line);
+		if (!match) {
+			throw new Error(
+				`Important context entry must be an absolute path with line range <path>:<start>-<end>: ${line}`,
+			);
+		}
+		const start = Number(match[2]);
+		const end = Number(match[3]);
+		if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start) {
+			throw new Error(`Important context range is invalid: ${line}`);
+		}
+		const key = `${match[1]}:${start}-${end}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		slices.push({ path: match[1], start, end });
+	}
+	if (slices.length > MAX_IMPORTANT_CONTEXT_SLICES) {
+		throw new Error(
+			`Important context lists ${slices.length} slices, exceeding the limit of ${MAX_IMPORTANT_CONTEXT_SLICES}`,
+		);
+	}
+	return slices;
+}
+
 function isWithin(root: string, target: string): boolean {
 	const rel = relative(root, target);
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
@@ -508,6 +562,55 @@ function formatActiveGuideFiles(files: ActiveFile[]): string {
 	return formatActiveFiles("Active guide files", files);
 }
 
+async function loadImportantContextSlices(
+	slices: readonly ImportantContextSlice[],
+	cwd: string,
+): Promise<ActiveFile[]> {
+	const roots = [await realpath(cwd)];
+	const artifactDir = join(tmpdir(), "pi");
+	try {
+		roots.push(await realpath(artifactDir));
+	} catch {
+		// The artifact directory need not exist until a plan or report is written.
+	}
+
+	const encoder = new TextEncoder();
+	const files: ActiveFile[] = [];
+	let totalBytes = 0;
+	for (const slice of slices) {
+		let resolvedPath: string;
+		try {
+			resolvedPath = await realpath(slice.path);
+		} catch {
+			throw new Error(`Important context file does not exist: ${slice.path}`);
+		}
+		const fileStat = await stat(resolvedPath);
+		if (!fileStat.isFile()) {
+			throw new Error(`Important context path is not a regular file: ${slice.path}`);
+		}
+		if (!roots.some((root) => isWithin(root, resolvedPath))) {
+			throw new Error(`Important context path must be inside the workspace or artifact directory: ${slice.path}`);
+		}
+		const content = await readFile(resolvedPath, "utf8");
+		const lines = content.split("\n");
+		if (content.endsWith("\n")) lines.pop();
+		if (slice.end > lines.length) {
+			throw new Error(
+				`Important context range ${slice.start}-${slice.end} exceeds the current line count ${lines.length} of ${slice.path}`,
+			);
+		}
+		const sliceContent = lines.slice(slice.start - 1, slice.end).join("\n");
+		totalBytes += encoder.encode(sliceContent).length;
+		if (totalBytes > MAX_IMPORTANT_CONTEXT_BYTES) {
+			throw new Error(
+				`Important context exceeds the total size limit of ${MAX_IMPORTANT_CONTEXT_BYTES} bytes`,
+			);
+		}
+		files.push({ path: `${resolvedPath}:${slice.start}-${slice.end}`, content: sliceContent });
+	}
+	return files;
+}
+
 function buildSummaryPrompt(
 	conversationText: string,
 	previousSummary: string | undefined,
@@ -582,8 +685,12 @@ async function generateGtdSummary(
 	if (activeGuidePaths === null) {
 		throw new Error("GTD compaction summary is missing an <active-guides> block");
 	}
+	const importantContextSlices = parseImportantContextSlices(summary);
 	await loadActiveSkillFiles(activeSkillPaths, ctx.cwd);
 	await loadActiveGuideFiles(activeGuidePaths, ctx.cwd);
+	if (importantContextSlices !== null) {
+		await loadImportantContextSlices(importantContextSlices, ctx.cwd);
+	}
 	return { summary, usage: response.usage };
 }
 
@@ -818,6 +925,23 @@ export default function compactionExtension(pi: ExtensionAPI): void {
 				role: "custom",
 				customType: "gtd-active-guides",
 				content: formatActiveGuideFiles(files),
+				display: false,
+				timestamp: Date.now(),
+			});
+		}
+		const importantContextSlices = parseImportantContextSlices(summaryMessage.summary);
+		if (
+			importantContextSlices !== null &&
+			importantContextSlices.length > 0 &&
+			!event.messages.some(
+				(message) => message.role === "custom" && message.customType === "gtd-important-context",
+			)
+		) {
+			const slices = await loadImportantContextSlices(importantContextSlices, ctx.cwd);
+			injectedMessages.push({
+				role: "custom",
+				customType: "gtd-important-context",
+				content: formatActiveFiles("Important context slices", slices),
 				display: false,
 				timestamp: Date.now(),
 			});
