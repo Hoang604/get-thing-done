@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { calculateContextTokens } from "@earendil-works/pi-coding-agent";
 import { DecisionHarvester } from "./decision.ts";
@@ -25,23 +26,21 @@ Apply the following operational constraints silently; do not narrate them unless
 </critical_instructions>`;
 
 
+const CRITICAL_CUSTOM_TYPE = "gtd-critical-instructions";
+
 interface HookState {
-	compactionCount: number;
 	lastTokens: number;
 	criticalInitialized: boolean;
 	criticalLastInjectTokens: number;
-	criticalLastCompaction: number;
-	pendingPostCompactCritical: boolean;
+	pendingPersistCritical: boolean;
 }
 
 function initialGuardState(): HookState {
 	return {
-		compactionCount: 0,
 		lastTokens: 0,
 		criticalInitialized: false,
 		criticalLastInjectTokens: 0,
-		criticalLastCompaction: 0,
-		pendingPostCompactCritical: false,
+		pendingPersistCritical: false,
 	};
 }
 
@@ -55,17 +54,52 @@ function shouldInjectCritical(state: HookState, tokens: number): boolean {
 	if ((state.criticalLastInjectTokens === 0 || (tokens > 0 && tokens < state.criticalLastInjectTokens)) && tokens > 0) {
 		state.criticalLastInjectTokens = tokens;
 	}
-	return (
-		!state.criticalInitialized ||
-		tokens - state.criticalLastInjectTokens >= TOKEN_GROWTH ||
-		state.compactionCount > state.criticalLastCompaction
-	);
+	return !state.criticalInitialized || tokens - state.criticalLastInjectTokens >= TOKEN_GROWTH;
 }
 
 function markCriticalInjected(state: HookState, tokens: number): void {
 	state.criticalInitialized = true;
 	state.criticalLastInjectTokens = tokens;
-	state.criticalLastCompaction = state.compactionCount;
+}
+
+function latestCompactionSummaryIndex(messages: readonly AgentMessage[]): number {
+	for (let index = messages.length - 1; index >= 0; index -= 1) {
+		if (messages[index].role === "compactionSummary") return index;
+	}
+	return -1;
+}
+
+function hasPersistedCriticalAfterSummary(messages: readonly AgentMessage[], summaryIndex: number): boolean {
+	return messages.slice(summaryIndex + 1).some(
+		(message) => message.role === "custom" && message.customType === CRITICAL_CUSTOM_TYPE,
+	);
+}
+
+function branchHasPersistedCriticalAfterCompaction(ctx: ExtensionContext): boolean {
+	const branch = ctx.sessionManager.getBranch();
+	let compactionIndex = -1;
+	for (let index = branch.length - 1; index >= 0; index -= 1) {
+		if (branch[index].type === "compaction") {
+			compactionIndex = index;
+			break;
+		}
+	}
+	if (compactionIndex === -1) return false;
+	for (let index = compactionIndex + 1; index < branch.length; index += 1) {
+		const entry = branch[index];
+		if (entry.type === "custom_message" && entry.customType === CRITICAL_CUSTOM_TYPE) return true;
+	}
+	return false;
+}
+
+function queueCriticalPersist(pi: ExtensionAPI, state: HookState): void {
+	if (state.pendingPersistCritical) return;
+	state.pendingPersistCritical = true;
+	state.criticalInitialized = true;
+	pi.sendMessage(
+		{ customType: CRITICAL_CUSTOM_TYPE, content: CRITICAL_INSTRUCTIONS, display: false },
+		{ triggerTurn: false },
+	);
 }
 
 
@@ -79,11 +113,14 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
-		state.compactionCount += 1;
 		state.lastTokens = 0;
-		state.pendingPostCompactCritical = true;
 		resetReadGuard();
 		harvester.onCompaction(ctx.cwd);
+		if (!branchHasPersistedCriticalAfterCompaction(ctx)) queueCriticalPersist(pi, state);
+	});
+
+	pi.on("agent_settled", () => {
+		state.pendingPersistCritical = false;
 	});
 
 	pi.on("message_end", (event, _ctx) => {
@@ -117,18 +154,28 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("context", (event, ctx) => {
-		if (!state.pendingPostCompactCritical) return;
-		const tokens = getCurrentTokens(ctx, state);
-		state.pendingPostCompactCritical = false;
+	pi.on("context", (event, _ctx) => {
+		const summaryIndex = latestCompactionSummaryIndex(event.messages);
+		if (summaryIndex === -1) return;
+		if (hasPersistedCriticalAfterSummary(event.messages, summaryIndex)) {
+			state.pendingPersistCritical = false;
+			return;
+		}
+		queueCriticalPersist(pi, state);
 		const message = {
 			role: "custom" as const,
-			customType: "gtd-critical-instructions",
+			customType: CRITICAL_CUSTOM_TYPE,
 			content: CRITICAL_INSTRUCTIONS,
 			display: false,
 			timestamp: Date.now(),
 		};
-		return { messages: [...event.messages, message] };
+		return {
+			messages: [
+				...event.messages.slice(0, summaryIndex + 1),
+				message,
+				...event.messages.slice(summaryIndex + 1),
+			],
+		};
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
@@ -175,15 +222,35 @@ export default function gtdHooksExtension(pi: ExtensionAPI): void {
 		}
 		tokens = Math.max(tokens, getCurrentTokens(ctx, state));
 		const entries = [...event.entries];
-		if (shouldInjectCritical(state, tokens)) {
+		let compactionCriticalInjected = false;
+		for (let index = entries.length - 1; index >= 0; index -= 1) {
+			if (entries[index].type !== "compaction") continue;
+			const persistedAfter = entries.slice(index + 1).some(
+				(entry) => entry.type === "custom_message" && entry.customType === CRITICAL_CUSTOM_TYPE,
+			);
+			compactionCriticalInjected = persistedAfter;
+			if (!persistedAfter) {
+				entries.splice(index + 1, 0, {
+					type: "custom_message",
+					customType: CRITICAL_CUSTOM_TYPE,
+					content: CRITICAL_INSTRUCTIONS,
+					display: false,
+				});
+				markCriticalInjected(state, tokens);
+				compactionCriticalInjected = true;
+			}
+			break;
+		}
+		if (!compactionCriticalInjected && shouldInjectCritical(state, tokens)) {
 			markCriticalInjected(state, tokens);
 			entries.push({
 				type: "custom_message",
-				customType: "gtd-critical-instructions",
+				customType: CRITICAL_CUSTOM_TYPE,
 				content: CRITICAL_INSTRUCTIONS,
 				display: false,
 			});
 		}
+		state.pendingPersistCritical = false;
 		if (entries.length !== event.entries.length) {
 			return { entries, continue: event.continue };
 		}

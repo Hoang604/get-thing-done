@@ -86,6 +86,11 @@ interface ActiveFile {
 	content: string;
 }
 
+interface LoadOutcome {
+	readonly files: ActiveFile[];
+	readonly issues: string[];
+}
+
 interface DiscoveredSkillRoot {
 	skillFile: string;
 	referencesDir: string;
@@ -464,49 +469,86 @@ function isWithin(root: string, target: string): boolean {
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-async function loadActiveSkillFiles(paths: string[], cwd: string): Promise<ActiveFile[]> {
-	const discovered = loadSkills({ cwd, agentDir: getAgentDir(), skillPaths: [], includeDefaults: true }).skills;
-	const roots: DiscoveredSkillRoot[] = await Promise.all(
-		discovered.map(async (skill) => {
+function formatCaughtError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function loadActiveSkillFiles(paths: string[], cwd: string): Promise<LoadOutcome> {
+	const issues: string[] = [];
+	let discovered;
+	try {
+		discovered = loadSkills({ cwd, agentDir: getAgentDir(), skillPaths: [], includeDefaults: true }).skills;
+	} catch (error) {
+		issues.push(`Unable to discover skill files: ${formatCaughtError(error)}`);
+		return { files: [], issues };
+	}
+	const roots: DiscoveredSkillRoot[] = [];
+	for (const skill of discovered) {
+		try {
 			const baseDir = await realpath(skill.baseDir);
-			return {
+			roots.push({
 				skillFile: await realpath(skill.filePath),
 				referencesDir: join(baseDir, "references"),
-			};
-		}),
-	);
+			});
+		} catch (error) {
+			issues.push(`Unable to resolve discovered skill ${skill.filePath}: ${formatCaughtError(error)}`);
+		}
+	}
 
 	const seen = new Set<string>();
 	const files: ActiveFile[] = [];
 	for (const requestedPath of paths) {
 		if (!isAbsolute(requestedPath)) {
-			throw new Error(`Active skill path must be absolute: ${requestedPath}`);
+			issues.push(`Active skill path must be absolute: ${requestedPath}`);
+			continue;
 		}
 		let resolvedPath: string;
 		try {
 			resolvedPath = await realpath(requestedPath);
 		} catch {
-			throw new Error(`Active skill file does not exist: ${requestedPath}`);
+			issues.push(`Active skill file does not exist: ${requestedPath}`);
+			continue;
 		}
-		const fileStat = await stat(resolvedPath);
+		let fileStat;
+		try {
+			fileStat = await stat(resolvedPath);
+		} catch (error) {
+			issues.push(`Unable to inspect active skill file ${requestedPath}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		if (!fileStat.isFile()) {
-			throw new Error(`Active skill path is not a regular file: ${requestedPath}`);
+			issues.push(`Active skill path is not a regular file: ${requestedPath}`);
+			continue;
 		}
 		const allowed = roots.some(
 			(root) => resolvedPath === root.skillFile || isWithin(root.referencesDir, resolvedPath),
 		);
 		if (!allowed) {
-			throw new Error(`Active skill path is not a discovered SKILL.md or reference file: ${requestedPath}`);
+			issues.push(`Active skill path is not a discovered SKILL.md or reference file: ${requestedPath}`);
+			continue;
 		}
 		if (seen.has(resolvedPath)) continue;
+		let content: string;
+		try {
+			content = await readFile(resolvedPath, "utf8");
+		} catch (error) {
+			issues.push(`Unable to read active skill file ${requestedPath}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		seen.add(resolvedPath);
-		files.push({ path: resolvedPath, content: await readFile(resolvedPath, "utf8") });
+		files.push({ path: resolvedPath, content });
 	}
-	return files;
+	return { files, issues };
 }
 
-async function loadActiveGuideFiles(paths: string[], cwd: string): Promise<ActiveFile[]> {
-	const roots = [await realpath(cwd)];
+async function loadActiveGuideFiles(paths: string[], cwd: string): Promise<LoadOutcome> {
+	const issues: string[] = [];
+	const roots: string[] = [];
+	try {
+		roots.push(await realpath(cwd));
+	} catch (error) {
+		issues.push(`Unable to resolve workspace directory ${cwd}: ${formatCaughtError(error)}`);
+	}
 	const artifactDir = join(tmpdir(), "pi");
 	try {
 		roots.push(await realpath(artifactDir));
@@ -518,35 +560,49 @@ async function loadActiveGuideFiles(paths: string[], cwd: string): Promise<Activ
 	const files: ActiveFile[] = [];
 	for (const requestedPath of paths) {
 		if (!isAbsolute(requestedPath)) {
-			throw new Error(`Active guide path must be absolute: ${requestedPath}`);
+			issues.push(`Active guide path must be absolute: ${requestedPath}`);
+			continue;
 		}
 		if (basename(requestedPath) === "AGENTS.md") continue;
 		let resolvedPath: string;
 		try {
 			resolvedPath = await realpath(requestedPath);
 		} catch {
-			throw new Error(`Active guide file does not exist: ${requestedPath}`);
+			issues.push(`Active guide file does not exist: ${requestedPath}`);
+			continue;
 		}
 		if (basename(resolvedPath) === "AGENTS.md") continue;
-		const fileStat = await stat(resolvedPath);
+		let fileStat;
+		try {
+			fileStat = await stat(resolvedPath);
+		} catch (error) {
+			issues.push(`Unable to inspect active guide file ${requestedPath}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		if (!fileStat.isFile()) {
-			throw new Error(`Active guide path is not a regular file: ${requestedPath}`);
+			issues.push(`Active guide path is not a regular file: ${requestedPath}`);
+			continue;
 		}
 		if (fileStat.size > MAX_GUIDE_FILE_BYTES) {
-			throw new Error(
-				`Active guide file exceeds the size limit of ${MAX_GUIDE_FILE_BYTES} bytes: ${requestedPath}`,
-			);
+			issues.push(`Active guide file exceeds the size limit of ${MAX_GUIDE_FILE_BYTES} bytes: ${requestedPath}`);
+			continue;
 		}
 		if (!roots.some((root) => isWithin(root, resolvedPath))) {
-			throw new Error(
-				`Active guide path must be inside the workspace or artifact directory: ${requestedPath}`,
-			);
+			issues.push(`Active guide path must be inside the workspace or artifact directory: ${requestedPath}`);
+			continue;
 		}
 		if (seen.has(resolvedPath)) continue;
+		let content: string;
+		try {
+			content = await readFile(resolvedPath, "utf8");
+		} catch (error) {
+			issues.push(`Unable to read active guide file ${requestedPath}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		seen.add(resolvedPath);
-		files.push({ path: resolvedPath, content: await readFile(resolvedPath, "utf8") });
+		files.push({ path: resolvedPath, content });
 	}
-	return files;
+	return { files, issues };
 }
 
 function formatActiveFiles(label: string, files: ActiveFile[]): string {
@@ -565,8 +621,14 @@ function formatActiveGuideFiles(files: ActiveFile[]): string {
 async function loadImportantContextSlices(
 	slices: readonly ImportantContextSlice[],
 	cwd: string,
-): Promise<ActiveFile[]> {
-	const roots = [await realpath(cwd)];
+): Promise<LoadOutcome> {
+	const issues: string[] = [];
+	const roots: string[] = [];
+	try {
+		roots.push(await realpath(cwd));
+	} catch (error) {
+		issues.push(`Unable to resolve workspace directory ${cwd}: ${formatCaughtError(error)}`);
+	}
 	const artifactDir = join(tmpdir(), "pi");
 	try {
 		roots.push(await realpath(artifactDir));
@@ -582,33 +644,51 @@ async function loadImportantContextSlices(
 		try {
 			resolvedPath = await realpath(slice.path);
 		} catch {
-			throw new Error(`Important context file does not exist: ${slice.path}`);
+			issues.push(`Important context file does not exist: ${slice.path}`);
+			continue;
 		}
-		const fileStat = await stat(resolvedPath);
+		let fileStat;
+		try {
+			fileStat = await stat(resolvedPath);
+		} catch (error) {
+			issues.push(`Unable to inspect important context file ${slice.path}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		if (!fileStat.isFile()) {
-			throw new Error(`Important context path is not a regular file: ${slice.path}`);
+			issues.push(`Important context path is not a regular file: ${slice.path}`);
+			continue;
 		}
 		if (!roots.some((root) => isWithin(root, resolvedPath))) {
-			throw new Error(`Important context path must be inside the workspace or artifact directory: ${slice.path}`);
+			issues.push(`Important context path must be inside the workspace or artifact directory: ${slice.path}`);
+			continue;
 		}
-		const content = await readFile(resolvedPath, "utf8");
+		let content: string;
+		try {
+			content = await readFile(resolvedPath, "utf8");
+		} catch (error) {
+			issues.push(`Unable to read important context file ${slice.path}: ${formatCaughtError(error)}`);
+			continue;
+		}
 		const lines = content.split("\n");
 		if (content.endsWith("\n")) lines.pop();
 		if (slice.end > lines.length) {
-			throw new Error(
+			issues.push(
 				`Important context range ${slice.start}-${slice.end} exceeds the current line count ${lines.length} of ${slice.path}`,
 			);
+			continue;
 		}
 		const sliceContent = lines.slice(slice.start - 1, slice.end).join("\n");
-		totalBytes += encoder.encode(sliceContent).length;
-		if (totalBytes > MAX_IMPORTANT_CONTEXT_BYTES) {
-			throw new Error(
-				`Important context exceeds the total size limit of ${MAX_IMPORTANT_CONTEXT_BYTES} bytes`,
+		const sliceBytes = encoder.encode(sliceContent).length;
+		if (totalBytes + sliceBytes > MAX_IMPORTANT_CONTEXT_BYTES) {
+			issues.push(
+				`Important context slice ${slice.path}:${slice.start}-${slice.end} exceeds the total size limit of ${MAX_IMPORTANT_CONTEXT_BYTES} bytes`,
 			);
+			continue;
 		}
+		totalBytes += sliceBytes;
 		files.push({ path: `${resolvedPath}:${slice.start}-${slice.end}`, content: sliceContent });
 	}
-	return files;
+	return { files, issues };
 }
 
 function buildSummaryPrompt(
@@ -685,12 +765,7 @@ async function generateGtdSummary(
 	if (activeGuidePaths === null) {
 		throw new Error("GTD compaction summary is missing an <active-guides> block");
 	}
-	const importantContextSlices = parseImportantContextSlices(summary);
-	await loadActiveSkillFiles(activeSkillPaths, ctx.cwd);
-	await loadActiveGuideFiles(activeGuidePaths, ctx.cwd);
-	if (importantContextSlices !== null) {
-		await loadImportantContextSlices(importantContextSlices, ctx.cwd);
-	}
+	parseImportantContextSlices(summary);
 	return { summary, usage: response.usage };
 }
 
@@ -890,6 +965,20 @@ export default function compactionExtension(pi: ExtensionAPI): void {
 		},
 	);
 
+	const reportedLoadIssues = new Set<string>();
+	const reportLoadIssues = (ctx: ExtensionContext, issues: readonly string[]): void => {
+		const current = new Set(issues);
+		for (const issue of reportedLoadIssues) {
+			if (!current.has(issue)) reportedLoadIssues.delete(issue);
+		}
+		const fresh = issues.filter((issue) => !reportedLoadIssues.has(issue));
+		if (fresh.length === 0) return;
+		for (const issue of fresh) reportedLoadIssues.add(issue);
+		const text = `Compaction context load failures:\n${fresh.map((issue) => `- ${issue}`).join("\n")}`;
+		if (ctx.hasUI) ctx.ui.notify(text, "error");
+		else console.error(text);
+	};
+
 	pi.on("context", async (event, ctx) => {
 		const summaryIndex = event.messages.findIndex((message) => message.role === "compactionSummary");
 		if (summaryIndex === -1) return;
@@ -898,50 +987,59 @@ export default function compactionExtension(pi: ExtensionAPI): void {
 
 		const skillPaths = parseActiveSkillPaths(summaryMessage.summary) ?? [];
 		const guidePaths = parseActiveGuidePaths(summaryMessage.summary) ?? [];
+		const importantContextSlices = parseImportantContextSlices(summaryMessage.summary) ?? [];
+		const [skillOutcome, guideOutcome, sliceOutcome] = await Promise.all([
+			skillPaths.length > 0
+				? loadActiveSkillFiles(skillPaths, ctx.cwd)
+				: Promise.resolve<LoadOutcome>({ files: [], issues: [] }),
+			guidePaths.length > 0
+				? loadActiveGuideFiles(guidePaths, ctx.cwd)
+				: Promise.resolve<LoadOutcome>({ files: [], issues: [] }),
+			importantContextSlices.length > 0
+				? loadImportantContextSlices(importantContextSlices, ctx.cwd)
+				: Promise.resolve<LoadOutcome>({ files: [], issues: [] }),
+		]);
+		reportLoadIssues(ctx, [...skillOutcome.issues, ...guideOutcome.issues, ...sliceOutcome.issues]);
+
 		const injectedMessages: AgentMessage[] = [];
 		if (
-			skillPaths.length > 0 &&
+			skillOutcome.files.length > 0 &&
 			!event.messages.some(
 				(message) => message.role === "custom" && message.customType === "gtd-active-skills",
 			)
 		) {
-			const files = await loadActiveSkillFiles(skillPaths, ctx.cwd);
 			injectedMessages.push({
 				role: "custom",
 				customType: "gtd-active-skills",
-				content: formatActiveSkillFiles(files),
+				content: formatActiveSkillFiles(skillOutcome.files),
 				display: false,
 				timestamp: Date.now(),
 			});
 		}
 		if (
-			guidePaths.length > 0 &&
+			guideOutcome.files.length > 0 &&
 			!event.messages.some(
 				(message) => message.role === "custom" && message.customType === "gtd-active-guides",
 			)
 		) {
-			const files = await loadActiveGuideFiles(guidePaths, ctx.cwd);
 			injectedMessages.push({
 				role: "custom",
 				customType: "gtd-active-guides",
-				content: formatActiveGuideFiles(files),
+				content: formatActiveGuideFiles(guideOutcome.files),
 				display: false,
 				timestamp: Date.now(),
 			});
 		}
-		const importantContextSlices = parseImportantContextSlices(summaryMessage.summary);
 		if (
-			importantContextSlices !== null &&
-			importantContextSlices.length > 0 &&
+			sliceOutcome.files.length > 0 &&
 			!event.messages.some(
 				(message) => message.role === "custom" && message.customType === "gtd-important-context",
 			)
 		) {
-			const slices = await loadImportantContextSlices(importantContextSlices, ctx.cwd);
 			injectedMessages.push({
 				role: "custom",
 				customType: "gtd-important-context",
-				content: formatActiveFiles("Important context slices", slices),
+				content: formatActiveFiles("Important context slices", sliceOutcome.files),
 				display: false,
 				timestamp: Date.now(),
 			});
